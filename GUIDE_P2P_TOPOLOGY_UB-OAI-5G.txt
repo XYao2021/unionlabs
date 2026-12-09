@@ -178,6 +178,6 @@
    ./run.sh topologies <name>            one topology's wiring
    ./prepare.sh --help                   survey options
    deploy/workspace/topologies/TEMPLATE.jsonc        the hand-written equivalent
-   deploy/workspace/topologies/echo-pair-x310.json   a finished X310 pair, TCP ACK
+   deploy/workspace/topologies/echo-pair-x310.jsonc   a finished X310 pair, TCP ACK
    deploy/workspace/topologies/README.md             the topology schema
    COMMANDS_RUN.txt section 1             the same link as hand-typed radio.sh

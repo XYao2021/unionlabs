@@ -32,6 +32,7 @@ import subprocess
 import threading
 import time
 import uuid
+from firmware_build import Builder
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -50,7 +51,11 @@ RX_TAIL_S = 2.0             # RX keeps listening this long after the TX stops
 # boards named here are ever flashed, and only with these exact files (--firmware, the
 # LoRa_Sensing backup folder; checked by md5 at startup). Adding a Pi here needs its board
 # type and its own firmware confirmed first: another MCU needs another build.
-FLASHABLE = {"raspberrypi-07": ("TEENSY40", "rx"),      # pi name -> (board, its own role)
+FLASHABLE = {"raspberrypi-02": ("TEENSY40", "tx"),      # pi name -> (board, its own role)
+             "raspberrypi-03": ("TEENSY40", "rx"),      # 02-05: USB bcdDevice 0279 = Teensy 4.0,
+             "raspberrypi-04": ("TEENSY40", "rx"),      # roles from their firmware (2026-12-03)
+             "raspberrypi-05": ("TEENSY40", "rx"),
+             "raspberrypi-07": ("TEENSY40", "rx"),
              "raspberrypi-08": ("TEENSY40", "tx"),
              "raspberrypi-09": ("TEENSY41", "tx"),
              "raspberrypi-16": ("TEENSY40", "rx"),
@@ -60,6 +65,7 @@ FIRMWARE = {("TEENSY40", "rx"): ("pi07/rx_acc.hex", "9ea8f6c14cc36626a25ed70ffe4
             ("TEENSY41", "rx"): ("pi09/rx_acc_t41.hex", "e529f01c6939fa6c0834add1a7dcffc2"),
             ("TEENSY41", "tx"): ("pi09/sx1276_sweep_tx_follow_t41.hex", "b96335ee462cbb11e8435faa98968877")}
 UNAVAILABLE = "unavailable for the test"
+NEEDS_REPAIR = "needs repair"
 
 
 # ───────────────────────────────────────────── reservations (pluggable) ──
@@ -85,8 +91,15 @@ def airtime_ms(sf, bw, cr, size, preamble=8):
 
 # ─────────────────────────────────────────────────────────── the Pis ──
 class Fleet:
-    def __init__(self, ssh_key=None, probe_ttl=60, enabled=None, firmware_dir=None):
+    def __init__(self, ssh_key=None, probe_ttl=60, enabled=None, firmware_dir=None, state_dir=None):
         self.ssh_key = ssh_key
+        # Boards a restore failed on. They stay out of use until someone repairs them, and
+        # this survives a gateway restart, so a stuck board is never offered by mistake.
+        self.repair_path = os.path.join(state_dir, "needs_repair.json") if state_dir else None
+        self.repairs = {}                   # pi name -> {"reason", "saved"}
+        if self.repair_path and os.path.exists(self.repair_path):
+            with open(self.repair_path, encoding="utf-8") as f:
+                self.repairs = json.load(f)
         self.firmware = {}                  # (board, role) -> hex bytes; empty = no role swaps
         if firmware_dir:
             for key, (path, md5) in FIRMWARE.items():
@@ -162,7 +175,7 @@ class Fleet:
         stale = refresh or time.time() - self.cache_t > self.ttl
         if stale:
             todo = [p for p in pis if p["online"] and p["name"] not in self.busy
-                    and self.allowed(p["name"])]
+                    and self.allowed(p["name"]) and p["name"] not in self.repairs]
             res = {}
             ts = [threading.Thread(target=lambda p=p: res.__setitem__(p["name"], self.probe(p)))
                   for p in todo]
@@ -176,17 +189,37 @@ class Fleet:
         for p in pis:
             if not self.allowed(p["name"]):
                 p["access"] = UNAVAILABLE
+            elif p["name"] in self.repairs:
+                p["access"] = NEEDS_REPAIR
+                p["repair_reason"] = self.repairs[p["name"]]["reason"]
             elif not p["online"]:
                 p["access"] = "offline"
             else:
                 p.update(self.cache.get(p["name"], {}))
             p["busy"] = self.busy.get(p["name"])
             p["can_swap"] = self.can_swap(p["name"])
-            p["home_role"] = FLASHABLE.get(p["name"], (None, None))[1]
+            p["mcu"], p["home_role"] = FLASHABLE.get(p["name"], (None, None))
         return pis
 
+    def mark_repair(self, name, reason, saved):
+        with self.lock:
+            self.repairs[name] = {"reason": reason, "saved": saved}
+            self._save_repairs()
+
+    def clear_repair(self, name):
+        with self.lock:
+            self.repairs.pop(name, None)
+            self._save_repairs()
+
+    def _save_repairs(self):
+        if self.repair_path:
+            os.makedirs(os.path.dirname(self.repair_path), exist_ok=True)
+            with open(self.repair_path, "w", encoding="utf-8") as f:
+                json.dump(self.repairs, f, indent=1)
+
     def can_swap(self, name):
-        return bool(self.firmware) and name in FLASHABLE and self.allowed(name)
+        return (bool(self.firmware) and name in FLASHABLE and self.allowed(name)
+                and name not in self.repairs)
 
     def agent(self, pi, args, log, stdin=None, timeout=30):
         """One short agent run (status, flash, apply): its events go to `log`."""
@@ -211,10 +244,11 @@ class Fleet:
             raise RuntimeError(f"{pi['name']}: no STATUS")
         return {k: v for k, v in st.items() if k not in ("event", "t")}
 
-    def flash(self, pi, role, log):
+    def flash(self, pi, role, log, data=None):
+        """Load a role's firmware, or `data`, a user's build compiled for this board."""
         mcu = FLASHABLE[pi["name"]][0]      # KeyError = refuse: never flash an unlisted Pi
         self.agent(pi, ["flash", "--role", role, "--mcu", mcu], log,
-                   stdin=self.firmware[(mcu, role)], timeout=120)
+                   stdin=data or self.firmware[(mcu, role)], timeout=120)
 
     def apply(self, pi, state, log):
         evs = self.agent(pi, ["apply", "--state", json.dumps(state)], log)
@@ -279,7 +313,7 @@ class Job:
         return v
 
 
-def validate(body, fleet, request_ctx):
+def validate(body, fleet, request_ctx, builder=None):
     def num(k, cast=int):
         try:
             v = cast(body[k])
@@ -340,11 +374,30 @@ def validate(body, fleet, request_ctx):
         # a board found away from home (a job cut off mid-way) is taken home afterwards too
         if swappable and (role != want or role != home):
             spec["swap"].append(p["name"])
+    # A user's build replaces the firmware for this job, so it must fit the board, and the
+    # board must be one the gateway can flash back afterwards.
+    spec["client"] = request_ctx.get("client")
+    spec["custom"] = {}
+    for p, want in ((tx, "tx"), (rx, "rx")):
+        build_id = body.get("custom_" + want)
+        if not build_id:
+            continue
+        if not builder or not fleet.can_swap(p["name"]):
+            raise ValueError(f"{p['name']} cannot take custom firmware")
+        meta, _ = builder.get(build_id)
+        if meta["role"] != want:
+            raise ValueError(f"build {build_id} is {meta['role'].upper()} firmware, not {want.upper()}")
+        if meta["mcu"] != p["mcu"]:
+            raise ValueError(f"build {build_id} is for {meta['mcu']} but {p['name']} is "
+                             f"{p['mcu']}: compile it again for this Pi")
+        spec["custom"][want] = {"build": build_id, "md5": meta["md5"]}
+        if p["name"] not in spec["swap"]:
+            spec["swap"].append(p["name"])
     spec["tx"], spec["rx"] = tx["name"], rx["name"]
     return spec, tx, rx
 
 
-def run_job(job, fleet, results_dir):
+def run_job(job, fleet, results_dir, builder=None):
     s = job.spec
     freq = int(round(s["freq_mhz"] * 1e6))
     common = ["--sf", s["sf"], "--bw", s["bw"], "--cr", s["cr"], "--freq", freq]
@@ -382,7 +435,11 @@ def run_job(job, fleet, results_dir):
             if pi["name"] in s["swap"]:
                 log = job.logs[pi["name"]]
                 saved[pi["name"]] = st = fleet.read_status(pi, log)
-                if st["role"] != want:
+                custom = s["custom"].get(want)
+                if custom:
+                    job.state = f"loading custom {want.upper()} firmware on {pi['name']}"
+                    fleet.flash(pi, want, log, data=builder.get(custom["build"])[1])
+                elif st["role"] != want:
                     job.state = f"loading {want.upper()} firmware on {pi['name']}"
                     fleet.flash(pi, want, log)
         job.state = "starting receiver"
@@ -428,6 +485,7 @@ def run_job(job, fleet, results_dir):
             except Exception as e:                            # noqa: BLE001
                 state = "failed"
                 error = "; ".join(x for x in (error, f"{name} NOT restored: {e}") if x)
+                fleet.mark_repair(name, str(e), st)
             if job.summary:
                 job.summary["boards_restored"][name] = ok
         job.state, job.error = state, error
@@ -467,20 +525,41 @@ def summarize(job):
 
 # ───────────────────────────────────────────────────────────── http ──
 class Gateway:
-    def __init__(self, fleet, results_dir):
-        self.fleet, self.results_dir = fleet, results_dir
+    def __init__(self, fleet, results_dir, builder=None):
+        self.fleet, self.results_dir, self.builder = fleet, results_dir, builder
         self.jobs = {}
 
     def submit(self, body, ctx):
-        spec, tx, rx = validate(body, self.fleet, ctx)
+        spec, tx, rx = validate(body, self.fleet, ctx, self.builder)
         job = Job(spec, tx, rx)
         taken = self.fleet.claim([tx["name"], rx["name"]], job.id)
         if taken:
             raise ValueError(f"busy with another job: {', '.join(taken)}")
         self.jobs[job.id] = job
-        threading.Thread(target=run_job, args=(job, self.fleet, self.results_dir),
+        threading.Thread(target=run_job, args=(job, self.fleet, self.results_dir, self.builder),
                          daemon=True).start()
         return job
+
+    def repair(self, name):
+        """Try the restore again, after someone has pressed the board's button."""
+        rec = self.fleet.repairs.get(name)
+        pi = next((p for p in self.fleet.tailnet() if p["name"] == name), None)
+        if not rec or not pi:
+            raise ValueError(f"{name} is not waiting for repair")
+        if self.fleet.claim([name], "repair"):
+            raise ValueError(f"{name} is busy")
+        try:
+            home, saved, log = FLASHABLE[name][1], rec["saved"], []
+            try:
+                self.fleet.flash(pi, home, log)
+                if saved.get("role") == home:
+                    self.fleet.apply(pi, saved, log)
+            except Exception as e:                            # noqa: BLE001
+                raise ValueError(f"{name} is still not responding: {e}")
+            self.fleet.clear_repair(name)
+            self.fleet.cache_t = 0.0
+        finally:
+            self.fleet.release([name])
 
 
 def make_handler(gw):
@@ -512,6 +591,13 @@ def make_handler(gw):
             if u.path == "/api/pis":
                 pis = visible_pis(self.ctx(), gw.fleet.list(refresh="refresh" in q))
                 return self.send(200, {"pis": pis, "limits": LIMITS, "bws": BWS})
+            if u.path == "/api/source":
+                try:
+                    if not gw.builder:
+                        raise ValueError("this gateway has no firmware source (--firmware)")
+                    return self.send(200, gw.builder.source((q.get("role") or [""])[0]))
+                except (OSError, ValueError) as e:
+                    return self.send(400, {"error": str(e)})
             if u.path == "/api/airtime":
                 try:
                     a = airtime_ms(int(q["sf"][0]), int(q["bw"][0]), int(q["cr"][0]),
@@ -545,7 +631,27 @@ def make_handler(gw):
                     return self.send(404, {"error": "no such job"})
                 j.stop()
                 return self.send(200, {"id": j.id, "stop_requested": True})
-            if urlparse(self.path).path != "/api/jobs":
+            path = urlparse(self.path).path
+            m = re.match(r"^/api/pis/([\w-]+)/repair$", path)
+            if m:
+                try:
+                    gw.repair(m.group(1))
+                    return self.send(200, {"repaired": m.group(1)})
+                except ValueError as e:
+                    return self.send(400, {"error": str(e)})
+            if path == "/api/compile":
+                try:
+                    if not gw.builder:
+                        raise ValueError("this gateway cannot compile (--firmware)")
+                    n = int(self.headers.get("Content-Length", 0))
+                    if n > MAX_COMPILE_BODY:
+                        raise ValueError("the sketch is too large")
+                    b = json.loads(self.rfile.read(n) or b"{}")
+                    return self.send(200, gw.builder.compile(b.get("role"), b.get("mcu"), b.get("files"),
+                                                             self.client_address[0]))
+                except ValueError as e:
+                    return self.send(400, {"error": str(e)})
+            if path != "/api/jobs":
                 return self.send(404, {"error": "not found"})
             try:
                 n = int(self.headers.get("Content-Length", 0))
@@ -558,6 +664,7 @@ def make_handler(gw):
 
 
 PAGE_PATH = os.path.join(HERE, "page.html")
+MAX_COMPILE_BODY = 8 * 1024 * 1024
 
 
 def main():
@@ -580,7 +687,10 @@ def main():
     if not os.path.exists(PAGE_PATH):
         raise SystemExit(f"missing {PAGE_PATH}")
     enabled = [x.strip() for x in a.pis.split(",") if x.strip()] if a.pis else None
-    gw = Gateway(Fleet(ssh_key=a.ssh_key, enabled=enabled, firmware_dir=a.firmware), a.results)
+    builder = (Builder(os.path.join(a.firmware, "source"), os.path.join(a.results, "builds"))
+               if a.firmware else None)
+    fleet = Fleet(ssh_key=a.ssh_key, enabled=enabled, firmware_dir=a.firmware, state_dir=a.results)
+    gw = Gateway(fleet, a.results, builder)
     srv = ThreadingHTTPServer((host, a.port), make_handler(gw))
     print(f"[gateway] http://{host}:{a.port}/   results -> {a.results}", flush=True)
     srv.serve_forever()

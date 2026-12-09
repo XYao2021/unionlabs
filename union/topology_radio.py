@@ -42,6 +42,9 @@ a socket and --ack-host/--ack-port come from the sink.
 """
 import argparse
 import os
+import shutil
+import signal
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -49,6 +52,7 @@ REPO = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import topology as tp                                        # noqa: E402
 import modem_opts                                            # noqa: E402
+import console                                               # noqa: E402
 
 # defaults -> the modem option each one sets. Only what the modem itself takes: a
 # topology key with no modem equivalent (steps, channel) is for the Python layer and
@@ -310,6 +314,22 @@ def main():
     # first version. Cheaper to keep honouring it than to have a command someone has
     # in their notes start failing.
     ap.add_argument("--run", action="store_true", help=argparse.SUPPRESS)
+    # The same two switches as an algorithm run (union/console.py). Here the user view
+    # shows the link's own outcome -- per-chunk channel state, the decoded message,
+    # the source's totals -- and sends UHD and modem chatter to a debug log.
+    ap.add_argument("--view", choices=console.VIEWS, default=console.default_view(),
+                    help="user (default): channel state and the link's result only; "
+                         "full: every modem and UHD line (or UNION_VIEW=full)")
+    ap.add_argument("--phy-log", choices=("on", "off"), default=console.default_phy_log(),
+                    help="in the user view, show every line the C++ PHY prints ([ACQ], [SYNC], "
+                         "[MODULATION], [DEMODULATION], [AGC], ... whatever its tag) "
+                         "alongside the [channel] lines; platform lines stay in the "
+                         "debug log. off (default) keeps them all in the log. "
+                         "UNION_PHY_LOG=on makes on the default.")
+    ap.add_argument("--channel-report", choices=("every", "summary", "off"),
+                    default="every",
+                    help="per-chunk channel lines (every), the closing summary only, "
+                         "or neither")
     a, extra = ap.parse_known_args()
 
     try:
@@ -337,6 +357,16 @@ def main():
             i += 1
         cmd = kept
     cmd += extra
+    con = None
+    if not a.dry_run:
+        role = cmd[0] if cmd and cmd[0] in ("tx", "rx") else ""
+        dev = cmd[cmd.index("--device") + 1] if "--device" in cmd[:-1] else "usrp"
+        con = console.install(
+            view=a.view, report=a.channel_report, algo="radio",
+            role=f"node {a.node}" + (f", {'source' if role == 'tx' else 'sink'}"
+                                     if role else ""),
+            phy=f"{dev} ({os.path.basename(topo.path) if getattr(topo, 'path', None) else a.name})",
+            raw_link=True, phy_log=a.phy_log)
     for n in notes:
         print(f"[radio] note: {n}", file=sys.stderr)
     script = os.path.join(REPO, "radio.sh")
@@ -348,6 +378,8 @@ def main():
         # radio.sh's own --dry-run prints the sdr_system line it would exec, so the
         # whole chain -- topology to radio.sh to modem -- is visible without a radio.
         cmd.append("--dry-run")
+    if con is not None:
+        return _run_filtered(con, script, cmd)
     # FLUSH FIRST. execv replaces the process image without running Python's exit
     # handlers, so anything still in a buffered stdout is simply gone -- and stdout is
     # buffered exactly when it is piped or redirected, which is when someone is
@@ -355,6 +387,41 @@ def main():
     sys.stdout.flush()
     sys.stderr.flush()
     os.execv(script, [script] + cmd)
+
+
+def _run_filtered(con, script, cmd):
+    """The user view: the modem runs as a CHILD whose fd 1/2 are the console's pipe, so
+    every line it prints is logged and read for channel state before any reaches the
+    screen. execv cannot do this -- there would be no process left to read the pipe.
+
+    stdbuf -oL: the modem's std::cout is fully buffered into a pipe, so without it a
+    sink's chunk lines would arrive in 4 KB lumps, or only at exit. Line buffering is
+    what a terminal would have given it."""
+    argv = [script] + cmd
+    sb = shutil.which("stdbuf")
+    if sb:
+        argv = [sb, "-oL", "-eL"] + argv
+    sys.stdout.flush()
+    sys.stderr.flush()
+    p = subprocess.Popen(argv)
+    rc = None
+    while rc is None:
+        try:
+            rc = p.wait()
+        except KeyboardInterrupt:
+            # Ctrl-C reached the modem too (same process group); it stops its radio
+            # and prints its summary. Wait for that rather than abandoning it.
+            con.show("[unionlabs] interrupted -- waiting for the modem to stop", err=True)
+            try:
+                rc = p.wait(timeout=10)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                p.send_signal(signal.SIGTERM)
+                rc = p.wait()
+    if rc not in (0, -signal.SIGINT, 130):
+        con.show(f"[unionlabs] the modem exited with status {rc}; its output is in "
+                 f"the debug log below", err=True)
+    con.close()
+    return 0 if rc in (-signal.SIGINT, 130) else (rc if rc >= 0 else 128 - rc)
 
 
 if __name__ == "__main__":

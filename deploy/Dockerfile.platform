@@ -11,6 +11,13 @@
 #    - NO entrypoint, NO web stack in the image, xstartup launches Xfce
 #  Deviations from the template are additive only: the unionlabs clone, its Python
 #  deps, and a build marker readable from the desktop terminal.
+#
+#  TWO IMAGES FROM THIS ONE FILE (build arg LORA_GATEWAY, set by build-platform.sh):
+#    LORA_GATEWAY=0  unionlabs-platform       P2P over USRP. No Tailscale, no tailnet key,
+#                                             no LoRa Gateway app on the desktop.
+#    LORA_GATEWAY=1  unionlabs-platform-lora  the same, plus the LoRa Gateway app and the
+#                                             tailnet join that lets its browser reach it.
+#  Everything LoRa-specific is in the LAST section, so the two share every heavy layer.
 # ─────────────────────────────────────────────────────────────────────────────
 FROM ubuntu:22.04
 
@@ -153,19 +160,6 @@ RUN apt-get update \
       echo "text/html=google-chrome.desktop"; } >> /root/.config/mimeapps.list \
  && echo 'export BROWSER=/usr/local/bin/google-chrome' >> /root/.bashrc
 
-# ── Tailscale, so a session's browser can reach the LoRa gateway ─────────────
-#    The LoRa Pis cannot join the platform; a gateway on a lab machine in the tailnet
-#    runs jobs on them (drivers/lora/gateway). deploy/workspace/lora-tailnet.sh joins the
-#    tailnet at session start, in USERSPACE mode -- a pod cannot create a TUN device.
-#    Static binaries, pinned, so the image never downloads anything at session start.
-ARG TAILSCALE_VERSION=1.102.2
-RUN curl -fsSL "https://pkgs.tailscale.com/stable/tailscale_${TAILSCALE_VERSION}_amd64.tgz" \
-      | tar -xz -C /tmp \
- && install -m 755 /tmp/tailscale_${TAILSCALE_VERSION}_amd64/tailscale  /usr/local/bin/tailscale \
- && install -m 755 /tmp/tailscale_${TAILSCALE_VERSION}_amd64/tailscaled /usr/local/bin/tailscaled \
- && rm -rf /tmp/tailscale_${TAILSCALE_VERSION}_amd64 \
- && tailscale version | head -1
-
 
 # ── xstartup: TurboVNC 3.x ignores ~/.vnc/xstartup entirely ──
 #    Its vncserver defaults $xstartup to the BUNDLED /opt/TurboVNC/bin/xstartup.turbovnc
@@ -202,10 +196,11 @@ grep -q 'experiments/env/venv' /root/.bashrc 2>/dev/null || \
 setsid python3 /opt/unionlabs/deploy/workspace/discover-node.py --daemon \
   >/tmp/discover-node.log 2>&1 < /dev/null &
 
-# Join the tailnet (ephemeral, tag:unionlabs-session) so the browser can reach the LoRa
-# gateway, and put a "LoRa Gateway" launcher on the desktop. Detached: logging in takes
-# seconds, and without a key or the binary it logs why and does nothing.
-setsid bash /opt/unionlabs/deploy/workspace/lora-tailnet.sh < /dev/null >/dev/null 2>&1 &
+# LoRa image only (the script is absent otherwise): join the tailnet (ephemeral,
+# tag:unionlabs-session) so the browser can reach the LoRa gateway, and put a "LoRa
+# Gateway" launcher on the desktop. Detached: logging in takes seconds, and without a
+# key it logs why and does nothing.
+[ -x /usr/local/bin/tailscaled ] && setsid bash /opt/unionlabs/deploy/workspace/lora-tailnet.sh < /dev/null >/dev/null 2>&1 &
 
 # NOTE: nothing here publishes ports any more. That used to run in this session
 # and needed a Kubernetes API grant to do it, which meant handing the container --
@@ -298,7 +293,28 @@ trap cleanup TERM INT
 while true; do sleep 3600 & wait $!; done
 EOF
 
-# ── The tailnet key and the gateway URL: LAST, so changing either rebuilds seconds ──
+# ══ LoRa Gateway image only (LORA_GATEWAY=1) ═════════════════════════════════════
+#    LAST, so the P2P and LoRa images share every layer above and the LoRa one costs
+#    seconds on top. With LORA_GATEWAY=0 nothing below installs anything: no Tailscale,
+#    no key, no launcher -- the session-start hook sees no tailscaled and skips the join.
+ARG LORA_GATEWAY=0
+
+# ── Tailscale, so a session's browser can reach the LoRa gateway ──
+#    The LoRa Pis cannot join the platform; a gateway on a lab machine in the tailnet
+#    runs jobs on them (drivers/lora/gateway). deploy/workspace/lora-tailnet.sh joins the
+#    tailnet at session start, in USERSPACE mode -- a pod cannot create a TUN device.
+#    Static binaries, pinned, so the image never downloads anything at session start.
+ARG TAILSCALE_VERSION=1.102.2
+RUN if [ "$LORA_GATEWAY" = 1 ]; then \
+      curl -fsSL "https://pkgs.tailscale.com/stable/tailscale_${TAILSCALE_VERSION}_amd64.tgz" \
+        | tar -xz -C /tmp \
+   && install -m 755 /tmp/tailscale_${TAILSCALE_VERSION}_amd64/tailscale  /usr/local/bin/tailscale \
+   && install -m 755 /tmp/tailscale_${TAILSCALE_VERSION}_amd64/tailscaled /usr/local/bin/tailscaled \
+   && rm -rf /tmp/tailscale_${TAILSCALE_VERSION}_amd64 \
+   && tailscale version | head -1; \
+    else echo "P2P image: no Tailscale, no LoRa Gateway"; fi
+
+# ── The tailnet key and the gateway URL ──
 #    The key arrives as a BUILD SECRET (build-platform.sh, TAILNET_KEY_FILE), so it is
 #    never a build arg in the image history and never in git. A session reads it once to
 #    join, then lora-tailnet.sh deletes it. What makes a key in the image safe is the
@@ -311,15 +327,37 @@ EOF
 #    fingerprint of the key -- irreversible for a random secret -- so a different key is a
 #    different layer.
 ARG TAILNET_KEY_ID=none
+ARG LORA_GATEWAY_URL=http://thinkpad-laptop:8080/
 RUN --mount=type=secret,id=tailnet_key,required=false \
     mkdir -p /etc/unionlabs \
- && if [ -s /run/secrets/tailnet_key ]; then \
+ && if [ "$LORA_GATEWAY" != 1 ]; then \
+      rm -f /etc/unionlabs/tailnet.key /etc/unionlabs/lora-gateway; \
+    elif [ -s /run/secrets/tailnet_key ]; then \
       install -m 600 /run/secrets/tailnet_key /etc/unionlabs/tailnet.key \
       && echo "tailnet key installed (id ${TAILNET_KEY_ID})"; \
     else rm -f /etc/unionlabs/tailnet.key; \
-      echo "no tailnet key supplied: sessions will not join the tailnet"; fi
-ARG LORA_GATEWAY_URL=http://thinkpad-laptop:8080/
-RUN echo "$LORA_GATEWAY_URL" > /etc/unionlabs/lora-gateway
+      echo "no tailnet key supplied: sessions will not join the tailnet"; fi \
+ && if [ "$LORA_GATEWAY" = 1 ]; then echo "$LORA_GATEWAY_URL" > /etc/unionlabs/lora-gateway; fi
+
+# The LoRa Gateway icon, built in like the VS Code and Chrome ones, so it is there from
+# the first frame and in the app menu. lora-tailnet.sh replaces the launcher once the
+# session has joined the tailnet. Until then, or if joining failed, the icon shows its log.
+RUN if [ "$LORA_GATEWAY" = 1 ]; then \
+      printf '%s\n' '#!/bin/sh' \
+        '# Replaced by lora-tailnet.sh after the tailnet join.' \
+        'exec /usr/local/bin/google-chrome --new-window file:///tmp/lora-tailnet.log' \
+        > /usr/local/bin/lora-gateway \
+   && chmod +x /usr/local/bin/lora-gateway \
+   && printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=LoRa Gateway' \
+        'Comment=Run point-to-point tests on the LoRa Pis' \
+        'Exec=/usr/local/bin/lora-gateway' 'Icon=network-wireless' 'Terminal=false' \
+        'Categories=Network;' > /usr/share/applications/lora-gateway.desktop \
+   && install -m 755 /usr/share/applications/lora-gateway.desktop /root/Desktop/lora-gateway.desktop; \
+    fi \
+ && echo "image   $([ "$LORA_GATEWAY" = 1 ] && echo 'unionlabs-platform-lora (P2P + LoRa Gateway)' \
+                                          || echo 'unionlabs-platform (P2P over USRP)')" \
+      >> /opt/unionlabs/BUILD_INFO.txt \
+ && cat /opt/unionlabs/BUILD_INFO.txt
 
 WORKDIR /workspace
 # Template contract: NO entrypoint; the platform execs TurboVNC into a container

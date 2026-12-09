@@ -25,7 +25,7 @@ RUN  (topology is the experimenter's choice: ring by default, fully connected, o
     ./run.sh --algo dl --role gossip --agents 6 --steps 20 --channel pyphy --snr-db 8
 
     # THE WHOLE RING FROM ONE FILE — the graph, the ports and the medium of every
-    # link are in /workspace/experiments/topologies/dl-ring3-tcp.json; each node says
+    # link are in /workspace/experiments/topologies/dl-ring3-tcp.jsonc; each node says
     # only which node it is (DL_NODE_ID / DL_NODES come from the file):
     ./run.sh --algo dl --topology dl-ring3-tcp --node n0
     ./run.sh --algo dl --topology dl-ring3-tcp --node n1

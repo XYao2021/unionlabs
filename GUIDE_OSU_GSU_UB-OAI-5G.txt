@@ -264,38 +264,144 @@
 
  >>> KNOWN GAP FOR X310 USERS: real_channel.py and marl_train.py expose
      --tx-args / --rx-args / --tx-gain / --rx-gain / --scheme, but they do
-     NOT expose --rx-subdev / --rx-ant / --tx-subdev / --tx-ant. They were
-     validated on B210s, where the defaults are correct. Your X310s have
-     antennas on the FIRST RF port only, so confirm the defaults select the
-     port you are cabled to BEFORE the session -- ask WINGS Lab, or use
-     ap_multi.py for the AP side, which does expose --rx-subdev/--rx-ant.
+     NOT expose --rx-subdev / --rx-ant / --tx-subdev / --tx-ant, and they
+     have NO FREQUENCY FLAG: the carrier is fixed at 915 MHz (marl_phy._phy).
+     They were validated on B210s with 900 MHz antennas, where those defaults
+     are correct. Your X310s carry 2.4 GHz antennas (vert2450), so a STEP 1
+     run as written transmits at 915 MHz through the wrong antenna. Tell the
+     platform team before the session -- or skip straight to STEP 2, whose
+     scripts DO take the carrier, subdev and antenna as flags.
 
- STEP 2 — DECENTRALIZED MULTI-AGENT.  >>> NEEDS A THIRD RADIO. <<<
- One AP plus TWO agents, each a separate process on its own node, sharing
- only the medium. UB-OAI 5G as documented cannot do this -- raise it with
- WINGS Lab early if you want it.
+ STEP 2 — MULTI-AGENT: ADD A THIRD NODE.  >>> NEEDS A THIRD RADIO. <<<
 
- # AP host -- the decoder/ACK router AND the slot clock:
- python3 ap_multi.py --agents 2 --scheme DQPSK --rx-args addr=192.168.40.2 \
-         --rx-subdev A:0 --rx-ant RX2 --rx-rate 2e6 --symbol-rate 1e6
- python3 slot_sync.py --agents 2 --slot-ms 150          # slot clock, port 5600
+ THE SCHEME. Two agents TRANSMIT on the SAME carrier into ONE receiver (the
+ AP). They share the medium and nothing else: neither agent sees the other.
 
- # Each agent host, pointing at the AP host:
- python3 agent_node.py --id 0 --tx-args addr=192.168.30.2 --scheme DQPSK \
-         --ap-host $AP_IP --slot-host $AP_IP
- python3 agent_node.py --id 1 --tx-args <THIRD RADIO> --scheme DQPSK \
-         --ap-host $AP_IP --slot-host $AP_IP
+        agent 0 (X310 .30.2) --\
+                                >-- 2400 MHz, same carrier --> AP (X310 .40.2)
+        agent 1 (THIRD RADIO) --/                                  |
+            ^          ^                                           |
+            |          +------- ACK over TCP, port 5599 -----------+
+            +------------------ SLOT tick over TCP, port 5600 -----+
 
- How the collision signal reaches an agent: the C++ ACK server is
- single-client, so ACK routing is done in Python. The C++ sink decodes a
- burst and prints its id (payload byte 0); ap_multi.py reads that and ACKs
- the matching agent. A collision decodes NOTHING, so no ACK goes out and the
- agent simply times out. That timeout is its only evidence a collision
- happened -- it never observes the other transmitter.
+   - Each burst carries the sender's id in payload byte 0. The AP decodes the
+     burst, reads the id, and ACKs THAT agent over its TCP connection. The C++
+     ACK server takes one client only, so ap_multi.py does this routing in
+     Python and uses the C++ sink purely as the decoder.
+   - A collision decodes NOTHING, so no ACK goes out and the agent times out.
+     That timeout is its only evidence a collision happened.
+   - SLOTTED mode (--slot-host on the AP and on every agent): slot_sync.py
+     ticks a shared clock and each agent announces 'TX' in the slots it uses.
+     The AP then judges each slot: >=2 intents = collision (no ACK to anyone),
+     exactly 1 intent AND its burst decoded = ACK, 1 intent and no decode =
+     real loss. So the collision is decided LOGICALLY, from the intents, and
+     the RF decode decides whether a lone burst survived.
+     Without --slot-host the agents fire asynchronously and only a real RF
+     overlap counts as a collision -- which two free-running agents rarely
+     hit. Use slotted mode for training.
+
+ ONLY THE RECEIVER (THE AP) HAS A FREQUENCY TO MATCH. Every agent's
+ --tx-freq MUST equal the AP's --rx-freq. The radio rate and packet size
+ MUST also match on every node, or the AP decodes nothing and every agent
+ sees only timeouts, which reads as "the agents learned to stay silent":
+     AP:     --rx-freq F   --rx-rate 2e6      --symbol-rate 1e6 --bytes-length 125
+     agent:  --tx-freq F   --sample-rate 2e6  --symbol-rate 1e6 --bytes-length 125
+ and --scheme DQPSK everywhere. The agent's DEFAULT --scheme is QPSK and its
+ default --sample-rate is 1.6e6, so always type these out.
+ (--tx-freq on agent_node.py was added 2026-11-02. Before that, every agent
+ transmitted at 915 MHz whatever the AP listened on. If `agent_node.py --help`
+ does not list it, `git pull`.)
+
+ ADDING THE THIRD NODE, step by step.
+
+ 2a. GET THE RADIO, AND FIND IT.
+     UB-OAI 5G as documented has two X310s. Ask WINGS Lab (guan@buffalo.edu)
+     for a third USRP with a 2.4 GHz antenna, on the same host or on one with
+     an IP route to the AP host. Then:
+        uhd_find_devices
+     Note the third radio's serial and type. The two X310s keep their roles:
+        192.168.40.2   AP       (receives; the only radio that needs a survey)
+        192.168.30.2   agent 0
+        <THIRD RADIO>  agent 1
+     Name the third radio by SERIAL (--tx-args serial=...). If it is another
+     X310, it may answer at 192.168.40.2 too -- that is UHD's default X310
+     address -- so an addr= can silently pick the wrong radio.
+
+     Per-device values for the agent flags (gains are this rig's measured
+     values, NOT agent_node.py's default of 89):
+                        --tx-subdev   --tx-ant   --tx-gain
+        X310 (UBX)      A:0           TX/RX      25
+        B210            A:A           TX/RX      75
+
+ 2b. SURVEY THE AP ONLY.  Agents only transmit; a survey measures what a
+     radio HEARS, so only the AP's matters. It picks the carrier F:
+        ./prepare.sh --device x310 --args addr=192.168.40.2 --subdev A:0 \
+                     --ant RX2 --band vert2450
+     Take F from "available frequencies (...) saved" at the end. 2400 MHz
+     is the carrier this rig has run on. Type F into EVERY command below.
+
+ 2c. CHECK EACH AGENT RADIO ALONE FIRST. Before any contention, prove each
+     transmitter reaches the AP by itself. Run the AP (2d) with --agents 1
+     and ONE agent at a time with --id 0. Both must collect ACKs on their own.
+     A radio that cannot be heard alone would otherwise look like an agent
+     that learned to back off.
+
+ 2d. AP HOST. START THESE FIRST, two terminals.
+     cd deploy/workspace/algorithms/marl_multi
+     python3 slot_sync.py --agents 2 --slot-ms 150             # clock, port 5600
+     python3 ap_multi.py  --agents 2 --scheme DQPSK \
+             --rx-args addr=192.168.40.2 --rx-subdev A:0 --rx-ant RX2 \
+             --rx-freq 2400e6 --rx-gain 20 \
+             --rx-rate 2e6 --symbol-rate 1e6 --bytes-length 125 \
+             --slot-host 127.0.0.1                             # ACK server, 5599
+
+ 2e. AGENT 0 -- the X310 at .30.2.
+     python3 agent_node.py --id 0 --scheme DQPSK \
+             --tx-args addr=192.168.30.2 --tx-subdev A:0 --tx-ant TX/RX \
+             --tx-freq 2400e6 --tx-gain 25 \
+             --sample-rate 2e6 --symbol-rate 1e6 --bytes-length 125 \
+             --ap-host $AP_HOST --slot-host $AP_HOST --slot-ms 150 \
+             --slots 600
+
+ 2f. AGENT 1 -- THE THIRD RADIO. Same carrier, same rates; only its id, its
+     radio and that radio's subdev/gain change. B210 example:
+     python3 agent_node.py --id 1 --scheme DQPSK \
+             --tx-args serial=<THIRD_SERIAL> --tx-subdev A:A --tx-ant TX/RX \
+             --tx-freq 2400e6 --tx-gain 75 \
+             --sample-rate 2e6 --symbol-rate 1e6 --bytes-length 125 \
+             --ap-host $AP_HOST --slot-host $AP_HOST --slot-ms 150 \
+             --slots 600
+
+     $AP_HOST is 127.0.0.1 when the agent runs on the AP's machine. From
+     another session, run `./run.sh ports` ON THE AP SESSION: it prints the
+     site name and ports another machine must dial (5599 ACK, 5600 slots).
+     Never paste a node's raw IP into a session.
+
+     --agents on slot_sync.py and ap_multi.py MUST equal the number of
+     agent_node.py processes, and --id runs 0..N-1. --slot-ms MUST be the same
+     on slot_sync.py and every agent, since it sizes each agent's ACK wait.
+
+ MORE AGENTS later: each further radio is one more agent_node.py with the
+ next --id, and --agents N+1 on slot_sync.py and ap_multi.py. Nothing else
+ changes, because every agent shares the one carrier.
+
+ expect: each agent saves its actor to marl_multi/results/agent<id>.pt. The
+ result to quote is the same as PART 4b: throughput approaching the
+ slotted-ALOHA optimum, and the collision rate falling as the agents learn.
+
+ If it fails:
+   - every agent times out, always   -> the AP decodes nothing. Check --tx-freq
+                                        == --rx-freq, the rates and
+                                        --bytes-length on every node, and
+                                        --scheme DQPSK everywhere. Then 2c.
+   - one agent never ACKed           -> that radio alone: 2c with only it.
+   - agent hangs at start            -> it cannot reach $AP_HOST:5599 or
+                                        :5600, or slot_sync / ap_multi is not
+                                        running yet. Start the AP side first.
 
  STILL PENDING ON HARDWARE: ap_multi._decode_stream has been validated only
- against a fake sink (--sim-test). Real RF decode is untested. Also confirm
- the agent's --bytes-length matches the AP's; both default to 125.
+ against a fake sink (--sim-test). Real RF decode with two transmitters on one
+ carrier is untested -- this step is that test.
 
 --------------------------------------------------------------------------------------------------------
  PART 7 — Reference and troubleshooting
@@ -359,4 +465,7 @@
  COMMANDS_RUN.txt. PART 6 follows BEGINNER_GUIDE §9.1 and INTEGRATION.md §7;
  the X310 addresses are substituted for the B210 serials those recipes use --
  re-read the KNOWN GAP note before the session.
+ Updated 2026-11-02: PART 6 STEP 2 rewritten as the third-node procedure.
+ Every flag in it was checked against the scripts' --help; the radio run
+ itself has not been done.
 ==============================================================================

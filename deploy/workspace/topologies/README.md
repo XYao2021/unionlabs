@@ -29,7 +29,7 @@ Anything typed on the command line still wins over the file, so a one-off change
 
 ## The example to start from
 
-`fl-star-tcp.json` — federated learning, one server and two clients, **every link over
+`fl-star-tcp.jsonc` — federated learning, one server and two clients, **every link over
 plain TCP/IP**, which is the wiring for a session with no antenna attached:
 
 ```json
@@ -55,13 +55,13 @@ machines. The four files here are meant to be copied and edited:
 
 | File | What it wires |
 |---|---|
-| `fl-star-tcp.json` | FedAvg, 1 server + 2 clients, all TCP/IP — **no radio needed** |
-| `fl-star-radio.json` | the same star on the lab rig: TX-only B210s → RX-only N210, reply over TCP |
-| `fl-chain-tcp.json` | a 3-node chain, client → relay → server, all TCP/IP |
-| `fl-chain-mixed.json` | the same chain with **one hop over the air and the next over Ethernet** |
-| `fl-star-crossnode.json` | the radio star **across machines**: bind in the pod, publish on the node's IP |
-| `dl-ring3-tcp.json` | decentralised learning, 3 peers in a ring, all TCP/IP |
-| `dl-pair-wireless.json` | two peers exchanging over the air, taking turns |
+| `fl-star-tcp.jsonc` | FedAvg, 1 server + 2 clients, all TCP/IP — **no radio needed** |
+| `fl-star-radio.jsonc` | the same star on the lab rig: TX-only B210s → RX-only N210, reply over TCP |
+| `fl-chain-tcp.jsonc` | a 3-node chain, client → relay → server, all TCP/IP |
+| `fl-chain-mixed.jsonc` | the same chain with **one hop over the air and the next over Ethernet** |
+| `fl-star-crossnode.jsonc` | the radio star **across machines**: bind in the pod, publish on the node's IP |
+| `dl-ring3-tcp.jsonc` | decentralised learning, 3 peers in a ring, all TCP/IP |
+| `dl-pair-wireless.jsonc` | two peers exchanging over the air, taking turns |
 
 ---
 
@@ -134,7 +134,7 @@ Every hop chooses its own carrier, so a chain can change medium half way:
 ```
 
 `n1` transmits to `n2` over the air and `n2` answers over TCP; `n2` then forwards to `n3`
-over TCP entirely. That is `fl-chain-mixed.json`, and it is the shape our rig actually
+over TCP entirely. That is `fl-chain-mixed.jsonc`, and it is the shape our rig actually
 allows: one B210 transmitting, one RX-only N210 receiving, and everything past the N210
 reached over Ethernet — because the N210 has nothing to transmit with.
 
@@ -156,7 +156,7 @@ frame its bytes the way `n3` reads them.
 **Replies always come back over TCP.** `down: wireless` is refused, by name, rather than
 half-honoured — the RX-only N210 never transmits, which is the whole reason the split
 exists. Two peers of a decentralised graph are the exception: they take turns, so
-`dl-pair-wireless.json` may use RF in both directions.
+`dl-pair-wireless.jsonc` may use RF in both directions.
 
 Without a file the same thing is reachable by flag:
 `--link chain --up-medium wireless --down-medium tcp`.

@@ -52,7 +52,10 @@ ROLE_OVERRIDE = {
 # installation work", and the persistent /workspace can hold a stale seed that
 # would make a shipped experiment skip or fail against code that is actually fine.
 # (The /workspace re-seed itself is covered separately by test_workspace_seed.)
-SMALL = {"FL_HIDDEN": "8", "DL_HIDDEN": "8",
+# UNION_VIEW=full: these checks read a failed run's output for the reason it failed
+# (a missing package, the pyphy diagnosis), which the user view sends to a log file.
+# The user view itself is checked separately, by _console_check.
+SMALL = {"FL_HIDDEN": "8", "DL_HIDDEN": "8", "UNION_VIEW": "full",
          "UNION_ALGO_DIR": os.path.join(REPO, "deploy", "workspace", "algorithms"),
          "UNION_TOPOLOGY_DIR": os.path.join(REPO, "deploy", "workspace", "topologies")}
 
@@ -244,6 +247,30 @@ def _calibration_check():
         print(f"      {line}")
     return ("sync calibration", "calibrate_sync.py no longer parses the modem's "
                                 "output or computes the documented threshold")
+
+
+def _console_check():
+    """The user view: the terminal shows the algorithm and the channel and nothing
+    else, the log keeps everything, and no error is ever hidden (union/console.py)."""
+    print(f"    {'user view (console)':<26} ", end="", flush=True)
+    t0 = time.time()
+    r = subprocess.run([sys.executable, os.path.join(HERE, "test_console.py")],
+                       cwd=REPO, capture_output=True, text=True)
+    dt = time.time() - t0
+    if r.returncode == 0:
+        m = re.search(r"(\d+) console paths checked", r.stdout)
+        print(f"{GREEN}pass{OFF} {DIM}{dt:5.1f}s  ({m.group(1) if m else '?'} paths){OFF}")
+        return None
+    dep = missing_dependency(r.stdout + r.stderr)
+    if dep:
+        print(f"{YEL}skip{OFF} {DIM}{dt:5.1f}s  {dep}{OFF}")
+        return None
+    print(f"{RED}FAIL{OFF} {DIM}{dt:5.1f}s{OFF}")
+    for line in (r.stdout + r.stderr).strip().splitlines():
+        if "FAIL" in line:
+            print(f"      {line.strip()}")
+    return ("user view", "the terminal shows platform output, hides the algorithm's, "
+                         "or hides an error")
 
 
 def _workspace_seed_check():
@@ -751,6 +778,10 @@ def main():
         failures.append(bad)
 
     bad = _prepare_publish_check()
+    if bad:
+        failures.append(bad)
+
+    bad = _console_check()
     if bad:
         failures.append(bad)
 

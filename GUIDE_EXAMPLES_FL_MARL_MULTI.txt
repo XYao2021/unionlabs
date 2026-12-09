@@ -1,0 +1,390 @@
+==============================================================================
+ UNIONLABS PLATFORM — TWO WORKED EXAMPLES, STEP BY STEP
+   A.  fl          federated learning on MNIST       (a server and its clients)
+   B.  marl_multi  multi-agent RL random access      (agents sharing one channel)
+==============================================================================
+
+ WHAT THESE TWO EXAMPLES SHOW
+
+   Write an algorithm once; run it over ANY physical layer. An algorithm only
+   says WHAT TO TRANSMIT and WHAT TO RECEIVE. Neither fl nor marl_multi
+   contains a line of radio code. The platform carries their bytes over the
+   PHY you pick, and the same code runs unchanged on every one of them.
+
+   Every run is three independent choices, and the flags keep them apart:
+
+     WHAT am I running?      --algo      fl | marl_multi | ...   (./run.sh list)
+     WHICH PHY carries it?   --channel   ideal | usrp | lora
+     WHICH PART am I?        --role      loopback | multi | tx | rx | ...
+                                         (or the algorithm's own names:
+                                          fl calls them server / client)
+
+   The two examples were chosen because they use the platform in opposite ways:
+
+                       fl                            marl_multi
+     ---------------   ---------------------------   ---------------------------
+     shape             star: clients -> server       N agents -> one access point
+     one step          a request/response round:     one time slot: each agent
+                       model up, FedAvg, model down  transmits or defers
+     payload           a whole model (50,890 floats) an 8-value burst
+     what matters      accuracy per round, and what  throughput per slot and
+                       a model costs to send         collisions: who backs off
+     the PHY's job     carry big payloads reliably   decide each burst: ACK = reward
+
+ THE PATH, the same for both examples:
+
+   radio-free (ideal)  ->  real modem + noise (usrp)  ->  LoRa  ->
+   one process per node  ->  real radios
+
+ Every step up to "real radios" needs NO hardware. Do them in order: when
+ something breaks later, you will know it is the radio and not the algorithm.
+
+ All commands are run from the repo root:   cd unionlabs
+
+--------------------------------------------------------------------------------
+ STEP 0 — Check the installation, and learn to read the output
+--------------------------------------------------------------------------------
+ ./run.sh selftest
+
+ Expected last line:
+   all 20 runnable checks passed — your installation works.
+
+ WHAT THE TERMINAL SHOWS. By default a run shows only two things:
+
+   1. the ALGORITHM's own output (its [fl] / [marl_multi] lines), and
+   2. the CHANNEL STATE, one [channel] line per transfer, and a summary.
+
+ Everything the platform and the modem print goes to a debug log, named on the
+ last line. Errors always reach the terminal.
+
+   [unionlabs] running fl (loopback) over usrp; platform and modem output go to ...
+   [channel] usrp  #1     SNR 8.0 dB  EVM 39.8%  CQI 7  BER 0.0e+00  ok
+       [fl] round 1: global test-acc=0.7587
+   [channel] summary over usrp: 4 transfers, 4 delivered (100.0%); SNR mean 8.0 dB ...
+   [unionlabs] debug log: ~/.unionlabs/logs/fl-loopback-20261208-164027-26847.log
+
+ What each PHY reports (a PHY shows only what it really measures):
+   usrp   measured SNR, EVM, BER, and a CQI derived from the SNR (LTE table)
+   lora   SNR, RSSI, airtime, retransmissions
+   radio  (real USRPs) preamble SNR per chunk, ARQ attempts, ok / LOST
+   ideal  lossless: no per-transfer lines, only the summary
+
+ Useful switches for any run:
+   --view full                 print everything here, as before
+   --channel-report summary    keep only the end-of-run summary (long runs)
+
+==============================================================================
+ PART A — fl : FEDERATED LEARNING ON MNIST
+==============================================================================
+
+ THE ALGORITHM (deploy/workspace/algorithms/fl/app.py)
+
+   client:  transmit() = its locally trained model     receive() = adopt the
+                                                        global model
+   server:  receive()  = collect each client's model   transmit() = FedAvg them
+
+   One step = one FL round: local SGD -> uplink -> FedAvg -> downlink -> adopt.
+   It declares ROLES = {"client": "tx", "server": "rx", ...}, so you type
+   --role server / --role client and never the PHY's tx / rx.
+
+--------------------------------------------------------------------------------
+ A1 — Radio-free, both ends in one process (lossless channel)
+--------------------------------------------------------------------------------
+ ./run.sh --algo fl --steps 5
+
+ Output (about 2 s):
+   [fl] client 0: 60000 samples, hidden=64, 30 local SGD steps/round, 50890 params/round
+   [fl] server: FedAvg over 1 client(s), hidden=64, 50890 params/round
+       [fl] round 1: global test-acc=0.7587
+       ...
+       [fl] round 5: global test-acc=0.8852
+   [channel] summary over ideal: 10 transfers, 10 delivered (100.0%)
+
+ Check: accuracy rises round over round. 10 transfers = 5 rounds x (up + down).
+ This is the algorithm on its own; the channel cannot lose anything.
+
+--------------------------------------------------------------------------------
+ A2 — The same code through the REAL C++ modem, with noise
+--------------------------------------------------------------------------------
+ ./run.sh --algo fl --channel usrp --snr-db 8 --steps 2
+
+ Output:
+   [channel] usrp  #1     SNR 8.0 dB  EVM 39.8%  CQI 7  BER 0.0e+00  ok
+       [fl] round 1: global test-acc=0.7587
+   [channel] usrp  #2     SNR 8.0 dB  EVM 39.8%  CQI 7  BER 0.0e+00  ok
+       [fl] client 0 round 1: test-acc=0.7587
+   ...
+   [channel] summary over usrp: 4 transfers, 4 delivered (100.0%); SNR mean 8.0 dB ...
+
+ Every model now goes through the actual modulation and turbo coding of the
+ USRP PHY, with noise added at --snr-db. Same accuracy as A1, because at 8 dB
+ the turbo code cleans up every bit (BER 0).
+
+ Try it: lower the SNR.
+   ./run.sh --algo fl --channel usrp --snr-db 4 --steps 2
+
+   [channel] usrp  #1     SNR 4.0 dB  EVM 63.1%  CQI 5  BER 7.3e-04  LOST
+   [channel] usrp  #2     SNR 4.0 dB  EVM 63.1%  CQI 5  BER 6.9e-04  LOST
+   [channel] summary over usrp: 2 transfers, 0 delivered (0.0%); ...
+
+ A bit error rate of only 7 in 10,000 and yet EVERY model is lost, and no
+ accuracy line is printed: no round completed. A model is 50,890 floats, about
+ 1.6 million bits, and one wrong bit spoils it. Between 8 dB and 4 dB, FL goes
+ from every model arriving to none arriving. Keep this in mind for Part B,
+ whose bursts are tiny.
+
+--------------------------------------------------------------------------------
+ A3 — The same code over LoRa (simulated SX1276, no hardware)
+--------------------------------------------------------------------------------
+ ./run.sh --algo fl --channel lora --lora-sf 7 --steps 2
+
+ Output:
+   [channel] lora  #1     SF7  SNR 8.0 dB  RSSI -112 dBm  airtime 329.39 s  ok
+   ...
+   [channel] summary over lora: 4 transfers, 4 delivered (100.0%); ...; airtime 1317.54 s
+
+ THE POINT OF THIS STEP: the run takes 2 seconds, but the AIRTIME is real
+ Semtech time-on-air. One FL model costs 329 s, about 5.5 minutes, of LoRa
+ airtime at SF7, and more at higher spreading factors (try --lora-sf 9). The
+ platform tells you what an experiment would really cost on the air before you
+ spend it. Shrinking the model is part of the algorithm's design problem.
+
+--------------------------------------------------------------------------------
+ A4 — A real star: one PROCESS per node, wired by one topology file
+--------------------------------------------------------------------------------
+ The file deploy/workspace/topologies/fl-star-tcp.jsonc describes 1 server
+ (srv) and 2 clients (c0, c1), every link over TCP/IP. Each node reads the
+ same file and says only which node it is.
+
+ Option 1 — start every node from one terminal:
+   ./run.sh topology fl-star-tcp --steps 3
+
+ Option 2 — one terminal per node. START THE SERVER FIRST:
+   ./run.sh --algo fl --topology fl-star-tcp --node srv
+   ./run.sh --algo fl --topology fl-star-tcp --node c0
+   ./run.sh --algo fl --topology fl-star-tcp --node c1
+
+ Output (option 1), each line prefixed by its node:
+        srv | [fl] server: FedAvg over 2 client(s), hidden=64, 50890 params/round
+         c0 | [fl] client 0: 30000 samples, ...
+         c1 | [fl] client 1: 30000 samples, ...
+        srv |     [fl] round 1: global test-acc=0.8179
+         c0 |     [fl] client 0 round 1: test-acc=0.8179
+        ...
+   all nodes finished: srv, c0, c1
+
+ Check: each client now holds HALF the data (30000 samples), and the server
+ really averages two different models every round. The file, not the command
+ line, decides who is client 0 and how many clients there are.
+
+--------------------------------------------------------------------------------
+ A5 — On real radios: two B210 clients -> one RX-only N210 server
+--------------------------------------------------------------------------------
+ File: deploy/workspace/topologies/fl-star-radio.jsonc
+   srv  n210  addr=192.168.10.2     receives only (RX2)  -> server
+   c0   b210  serial=30CD424        transmits (TX/RX)    -> client 0
+   c1   b210  serial=30CD3F7        transmits (TX/RX)    -> client 1
+   links: up = wireless (model over the air), down = tcp (the N210 never
+          transmits, so the aggregate and the ARQ ack come back over TCP/IP)
+
+ 1. Find your radios and note each one's serial / address:
+      uhd_find_devices
+
+ 2. Edit the file to match your rig:
+      - each node's "args" (serial=... or addr=...)
+      - each node's "host" = the IP address of the MACHINE that node runs on
+        (srv's host is where the clients send their TCP traffic)
+      - gains, if your path loss differs
+
+ 3. Check what each node will do, without touching a radio:
+      ./run.sh --algo fl --topology fl-star-radio --node srv --print-plan
+      ./run.sh --algo fl --topology fl-star-radio --node c0  --print-plan
+
+ 4. Run. START THE SERVER FIRST, then each client on its own machine:
+      ./run.sh --algo fl --topology fl-star-radio --node srv
+      ./run.sh --algo fl --topology fl-star-radio --node c0
+      ./run.sh --algo fl --topology fl-star-radio --node c1
+
+ What you see: the [fl] lines as before, plus one [channel] radio line per
+ chunk of the model, e.g.
+      [channel] radio #3     chunk 3/N  preamble SNR 18.4 dB  ok      (server)
+      [channel] radio #3     chunk 3/N  after 1 attempt  ok           (client)
+ (N = how many chunks one model is split into for the air; the values above
+ show the format, not a measured run.)
+ A chunk the client gave up on shows LOST. The full modem log is in the debug
+ log; rerun with --view full to watch it live while you bring the link up.
+
+ If nothing arrives: run the raw link first (./run.sh radio rx / tx, see
+ docs/COMMANDS.md) and use prepare.sh on the server to measure the carrier and
+ thresholds. That is a radio problem, not an FL problem: A1-A4 already proved
+ the algorithm.
+
+==============================================================================
+ PART B — marl_multi : MULTI-AGENT RL RANDOM ACCESS
+==============================================================================
+
+ THE ALGORITHM (deploy/workspace/algorithms/marl_multi/app.py)
+
+   N agents share ONE slotted channel to ONE access point. Every slot, each
+   agent's policy network chooses: transmit or defer.
+     0 transmit  -> idle slot
+     1 transmits -> its burst goes through the PHY; ACK if it decodes
+     2+ transmit -> COLLISION, nobody is ACKed
+   An agent sees only its OWN ACK, never the collision itself, and learns
+   online (A2C, needs torch) from:  delivered +1,  collided -1,  deferred 0.
+   It has to LEARN to back off; nobody tells it the right rate.
+
+   The benchmark is slotted ALOHA: the best possible throughput with N agents
+   is (1 - 1/N)^(N-1) deliveries per slot -> 0.50 for 2 agents, 0.42 for 4.
+
+--------------------------------------------------------------------------------
+ B1 — Radio-free: 4 agents, one process
+--------------------------------------------------------------------------------
+ ./run.sh --algo marl_multi --role multi --agents 4 --steps 3000
+
+ Output (about 25 s):
+       [marl_multi] agent0 step 300: P(transmit)~0.34  delivered=37 collisions=58
+       ...
+       [marl_multi] agent0 step 3000: P(transmit)~0.97  delivered=562 collisions=586
+   [channel] MAC   4 agents, 3000 slots: throughput 0.41/slot (slotted-ALOHA optimum 0.42),
+                   collisions 0.22, idle 0.36; P(transmit) per agent [0.97, 0.00, 0.01, 0.57]
+   [channel] summary over ideal: 1245 transfers, 1245 delivered (100.0%)
+
+ HOW TO READ IT
+   - The [channel] MAC line is the result. Throughput 0.41 per slot against an
+     optimum of 0.42: the agents learned to share the channel almost perfectly,
+     without being told how.
+   - "1245 delivered (100%)" is the PHY: every burst that was ALONE in its slot
+     decoded. Collisions happen above the PHY (two bursts in one slot), which is
+     why they appear on the MAC line and not in the channel summary.
+   - P(transmit) per agent shows HOW they shared it. In this run it is
+     unequal: agent 0 transmits almost always, agents 1 and 2 almost never.
+     That is a valid answer for throughput but not a fair one. Fairness is
+     not in the reward, so the agents do not learn it. Different
+     --agents / --steps give different splits.
+
+--------------------------------------------------------------------------------
+ B2 — Change the number of agents
+--------------------------------------------------------------------------------
+ ./run.sh --algo marl_multi --role multi --agents 2 --steps 3000
+
+   [channel] MAC   2 agents, 3000 slots: throughput 0.39/slot (slotted-ALOHA optimum 0.50),
+                   collisions 0.20, idle 0.41; P(transmit) per agent [0.68, 0.78]
+
+ The optimum moves with N (0.50 for 2 agents), and so does how close the
+ agents get to it. This is the experiment: compare the learned throughput to
+ the ALOHA optimum as N changes.
+
+--------------------------------------------------------------------------------
+ B3 — Every burst through the real modem, then over LoRa
+--------------------------------------------------------------------------------
+ ./run.sh --algo marl_multi --role multi --agents 4 --steps 600 \
+          --channel usrp --snr-db 8 --channel-report summary
+
+   [channel] summary over usrp: 272 transfers, 272 delivered (100.0%);
+             SNR mean 8.0 dB (min 7.4, max 8.6); CQI median 7
+
+ ./run.sh --algo marl_multi --role multi --agents 4 --steps 600 \
+          --channel lora --lora-sf 7 --channel-report summary
+
+   [channel] summary over lora: 272 transfers, 272 delivered (100.0%);
+             SNR mean 8.0 dB (min 6.6, max 9.2); RSSI mean -112 dBm; airtime 27.93 s
+
+ --channel-report summary because there is one transfer per successful slot,
+ hundreds per run. Lower --snr-db to make the PHY itself lose bursts: then a
+ missing ACK can mean "collided" OR "faded", and the agents cannot tell which.
+ That is exactly the situation on real radios.
+
+--------------------------------------------------------------------------------
+ B4 — Decentralised: one process per agent (still no radio)
+--------------------------------------------------------------------------------
+ On real hardware every agent is its own machine with its own radio. Rehearse
+ that with a mock medium, in three terminals:
+
+   cd deploy/workspace/algorithms/marl_multi
+   python3 mock_medium.py --agents 2 --slots 600
+   python3 agent_node.py --mock --id 0 --slots 600 --out /tmp/agent0.pt
+   python3 agent_node.py --mock --id 1 --slots 600 --out /tmp/agent1.pt
+
+ Each agent ends with a line like:
+   [agent 0] done. delivered=67 wasted=63 tx=130  learned P(tx|idle)=0.49 P(tx|busy)=0.47
+
+ (--out keeps the trained policy out of the repo's results/ folder. Without
+ it, the run overwrites results/agent0.pt and agent1.pt.)
+
+ Optional self-tests of the hardware-side pieces, each should end in PASS:
+   python3 ap_multi.py --self-test       # per-agent ACK routing
+   python3 ap_multi.py --sim-test        # parser + end to end with a fake decoder
+   python3 slot_sync.py --self-test      # the slot clock keeps 3 agents aligned
+
+--------------------------------------------------------------------------------
+ B5 — On real radios: 1 access point + 2 agents (3 USRPs)
+--------------------------------------------------------------------------------
+ This step uses marl_multi's own scripts rather than run.sh: the access point
+ must decode every burst, route each ACK to the right agent, and keep the slot
+ clock, which the one-process runner does not need. Their output is the full
+ log, not the user view.
+
+   cd deploy/workspace/algorithms/marl_multi
+
+ AP host. Start BOTH first:
+   python3 ap_multi.py --agents 2 --scheme QPSK --rx-args serial=<AP_SERIAL>
+     (N210 as AP: --rx-args addr=192.168.20.2 --rx-subdev A:0 --rx-rate 2e6
+                  --symbol-rate 1e6 --scheme DQPSK)
+   python3 slot_sync.py --agents 2 --slot-ms 150
+
+ Each agent host, pointing at the AP host's IP:
+   python3 agent_node.py --id 0 --tx-args serial=<AGENT0_SERIAL> --scheme QPSK \
+           --ap-host <AP_IP> --slot-host <AP_IP>
+   python3 agent_node.py --id 1 --tx-args serial=<AGENT1_SERIAL> --scheme QPSK \
+           --ap-host <AP_IP> --slot-host <AP_IP>
+
+ Success: the AP prints [BURST] id=... for every decoded frame and routes the
+ ACK to that agent; two agents in one slot -> COLLISION, no ACK; the collision
+ rate falls as the agents learn to back off.
+
+ Optional, real contention from a jammer:
+   python3 ../jammer/jammer.py --tx-args serial=<JAMMER> --freq 915e6 \
+           --mode burst --interval 150 --duration 300 --tx-gain 80
+
+==============================================================================
+ QUICK REFERENCE
+==============================================================================
+ ./run.sh selftest                                              # installation OK?
+ ./run.sh list                                                  # algorithms + roles
+
+ # fl
+ ./run.sh --algo fl --steps 5                                   # A1 radio-free
+ ./run.sh --algo fl --channel usrp --snr-db 8 --steps 2         # A2 modem + noise
+ ./run.sh --algo fl --channel lora --lora-sf 7 --steps 2        # A3 LoRa airtime
+ ./run.sh topology fl-star-tcp --steps 3                        # A4 one process/node
+ ./run.sh --algo fl --topology fl-star-radio --node srv         # A5 radios (srv 1st)
+ ./run.sh --algo fl --topology fl-star-radio --node c0
+
+ # marl_multi
+ ./run.sh --algo marl_multi --role multi --agents 4 --steps 3000                 # B1
+ ./run.sh --algo marl_multi --role multi --agents 2 --steps 3000                 # B2
+ ./run.sh --algo marl_multi --role multi --agents 4 --steps 600 \
+          --channel usrp --snr-db 8 --channel-report summary                     # B3
+ python3 ap_multi.py ... | slot_sync.py ... | agent_node.py --id N ...           # B5
+
+ # any run
+ --view full                  everything on the terminal (bringing up radios)
+ --channel-report summary     one summary instead of a line per transfer
+ debug logs                   ~/.unionlabs/logs/   (UNION_LOG_DIR moves them)
+
+==============================================================================
+ TROUBLESHOOTING
+==============================================================================
+ "No module named 'torch'"   marl_multi needs torch:  python3 -m pip install torch
+ "needs the 'pyphy' extension"
+                             --channel usrp needs the compiled modem:
+                             drivers/usrp/bindings/build.sh
+ A crash in your algorithm   its full traceback is printed on the terminal.
+ A platform error            one line on the terminal; the full traceback is in
+                             the debug log named on the next line.
+ Star hangs at "waiting"     a node was started before the server, or a host /
+                             port in the topology is wrong. Start srv first;
+                             check with --print-plan.
+ Radio run: nothing decodes  test the raw link (./run.sh radio rx / tx) and run
+                             prepare.sh on the receiver; then come back here.

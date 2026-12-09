@@ -50,7 +50,7 @@ they are rather than reflashed:
 So a board's role comes from what is flashed on it. (pi07 = rx, pi08 = tx.) Power is
 2–17 dBm because the firmware caps it.
 
-**Role swaps.** With `--firmware`, a Pi in `FLASHABLE` (07, 08, 09, 16, 18) can take the other role for one job:
+**Role swaps.** With `--firmware`, a Pi in `FLASHABLE` (02, 03, 04, 05, 07, 08, 09, 16, 18) can take the other role for one job:
 the gateway saves its `STATUS`, flashes the other firmware, runs the job, flashes its own
 firmware back and restores its settings, on every way out of the job, Stop included. The
 job only ends after that. It adds about 25 s (a swap of both boards: 36 s for 20 packets).
@@ -91,6 +91,30 @@ stdin stays open as a control line: `stop` ends the job early, and EOF — the g
 the SSH connection dying — ends it too. Either way the agent's `finally` restores the
 board, so a lost gateway cannot leave a radio transmitting.
 
+## Custom firmware
+
+A user can edit the TX or RX Arduino code on the page, compile it, and run it for one job.
+
+1. **Edit:** `GET /api/source?role=tx|rx` loads the sketch from `<firmware>/source`.
+2. **Compile:** `POST /api/compile` builds for the chosen Pi's board. Teensy 4.0 and 4.1 need
+   different builds, so a build is refused on the wrong board.
+3. **Run:** the job sends `custom_tx` and/or `custom_rx`. The gateway saves the board's
+   `STATUS`, loads the build, runs the job, then flashes the board's own firmware back and
+   restores its settings, Stop included.
+
+- **Sandbox.** The compiler runs in the `lora-compile` container (`compile/Dockerfile`) with no
+  network, a read-only root and only the sketch mounted. Otherwise an `#include` of a gateway
+  file, such as its SSH key, would print that file into the compile log. Build the image once:
+  `docker build -t lora-compile compile/`.
+- **Keep the protocol.** The gateway drives the board with `STATUS`, `SET`, `START` and `STOP`, and
+  `STATUS` must still answer with the right role, or the job fails and the board is restored.
+- **No radio limits.** Custom code can ignore the page's limits on power, frequency and on-air
+  time. Users are trusted, and each build keeps its source, hex, log and client address under
+  `<results>/builds/<id>/`. The job's JSON names the build.
+- **Needs repair.** If a restore fails, for example because the code broke USB, the Pi shows
+  "needs repair" and is not offered for jobs, even after a gateway restart. Press the Teensy's
+  button, then **Retry restore** (`POST /api/pis/<name>/repair`).
+
 ## The page, live
 
 While a job runs the page polls once a second and fetches only the new log lines
@@ -107,7 +131,8 @@ While a job runs the page polls once a second and fetches only the new log lines
 
 API: `GET /api/pis[?refresh=1]`, `POST /api/jobs`, `GET /api/jobs`,
 `GET /api/jobs/<id>[?since=<pi>:<n>,…]`, `POST /api/jobs/<id>/stop`,
-`GET /api/jobs/<id>/download`, `GET /api/airtime?sf=&bw=&cr=&size=`.
+`GET /api/jobs/<id>/download`, `GET /api/airtime?sf=&bw=&cr=&size=`, `GET /api/source?role=`,
+`POST /api/compile`, `POST /api/pis/<name>/repair`.
 
 ## Reservations
 

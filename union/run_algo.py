@@ -37,6 +37,7 @@ REPO = os.path.dirname(HERE)                            # union/ -> repo
 sys.path.insert(0, HERE)
 import phy_link as pl
 import topology as tp
+import console
 
 
 def _has_io(c):
@@ -107,7 +108,14 @@ CHANNEL_ALIASES = {"sim": "ideal", "pyphy": "usrp"}
 
 
 def build_channel(a):
-    """Turn the CLI into a PHY. One place, so every runner offers the same choices."""
+    """Turn the CLI into a PHY. One place, so every runner offers the same choices.
+    In the user view every transfer also reports its channel state (union/console.py);
+    the channel itself is unchanged."""
+    kind = CHANNEL_ALIASES.get(a.channel, a.channel)
+    return console.watch_channel(_make_channel(a), kind)
+
+
+def _make_channel(a):
     kind = CHANNEL_ALIASES.get(a.channel, a.channel)
     if kind == "usrp":
         if a.usrp_backend == "radio":
@@ -1487,6 +1495,22 @@ def build_parser():
                          "lines per block per stage). Diagnosis still prints: [ACQ], "
                          "CRC, ARQ progress, clip guard, RX timeouts, [BER], [ERROR]. "
                          "Only the radio backend runs the process that prints them.")
+    ap.add_argument("--view", choices=console.VIEWS, default=console.default_view(),
+                    help="user (default): the terminal shows only the algorithm's own "
+                         "output and one [channel] line per transfer (SNR, RSSI, CQI, "
+                         "EVM, BER, airtime -- whatever the PHY measures); everything "
+                         "the platform and the modem print goes to a debug log named on "
+                         "the first line. Errors always show. full: print everything "
+                         "here, as before. UNION_VIEW=full makes full the default.")
+    ap.add_argument("--phy-log", choices=("on", "off"), default=console.default_phy_log(),
+                    help="in the user view, show every line the C++ PHY prints ([ACQ], [SYNC], "
+                         "[MODULATION], [DEMODULATION], [AGC], ... whatever its tag) "
+                         "alongside the [channel] lines; platform lines stay in the "
+                         "debug log. off (default) keeps them all in the log. "
+                         "UNION_PHY_LOG=on makes on the default.")
+    ap.add_argument("--channel-report", choices=console.REPORTS, default="every",
+                    help="in the user view: a [channel] line for every transfer "
+                         "(default), only the end-of-run summary, or neither")
     ap.add_argument("--rx-freq", type=float, default=None, metavar="MHz",
                     help="carrier to RECEIVE on, when it differs from --freq. With an "
                          "RF acknowledgement the two directions use different "
@@ -1626,6 +1650,15 @@ def main():
     a._typed_usrp = {kv.split("=", 1)[0].strip().replace("-", "_")
                      for kv in (getattr(a, "usrp_set", []) or []) if "=" in kv}
 
+    # THE USER VIEW starts here, before any layer below announces anything, so the
+    # experimenter sees their algorithm and the channel and the rest goes to the log.
+    # Not for --print-plan: there the platform's resolution IS what was asked for.
+    if not a.print_plan:
+        console.install(view=a.view, report=a.channel_report, algo=a.algo,
+                        role=(a.role or (f"node {a.node}" if a.node is not None else "loopback")),
+                        phy=CHANNEL_ALIASES.get(a.channel, a.channel),
+                        phy_log=a.phy_log)
+
     # the wiring file, when --topology names one: it fills in everything about THIS node
     # that was not typed on the command line (role, ports, hosts, radio, medium).
     # What prepare_phy measured on this testbed goes on FIRST, so the topology's
@@ -1737,6 +1770,15 @@ def main():
               f"(slotted-ALOHA optimum = {opt:.2f})  "
               f"collision-rate={st['collisions']/max(1,st['slots']):.2f}  "
               f"per-agent P(transmit)=[{', '.join(f'{p:.2f}' for p in ptx)}]")
+        # Collisions are decided ABOVE the PHY (two transmitters in a slot never reach
+        # transfer()), so the channel summary alone reads 100% delivered while half the
+        # slots collided. The contention is channel state too: say it in the user view.
+        sl = max(1, st["slots"])
+        console.result(f"[channel] MAC   {n} agents, {st['slots']} slots: "
+                       f"throughput {st['delivered']/sl:.2f}/slot (slotted-ALOHA "
+                       f"optimum {opt:.2f}), collisions {st['collisions']/sl:.2f}, "
+                       f"idle {st['idle']/sl:.2f}; P(transmit) per agent "
+                       f"[{', '.join(f'{p:.2f}' for p in ptx)}]")
     elif transport == "aircomp":
         # COMPUTE archetype: N sensors superpose -> AP recovers Σ v_i (the app owns the driver)
         if not callable(getattr(mod, "run", None)) or not callable(getattr(mod, "make", None)):
@@ -1784,7 +1826,7 @@ def main():
         # The link is driven by the PHY end (tx/rx/relay); the app is built under its own
         # name. WHICH PHY carries it is --channel, exactly as for the group runners: the
         # roles are the middleware's, not any one driver's.
-        link = build_link(a, transport)
+        link = console.watch_link(build_link(a, transport), "lora")
         app = factory(algo_role, index=a.role_index, total=a.clients)
         n = 0
         try:

@@ -259,6 +259,10 @@ def find_loader():
     raise RuntimeError("no teensy_loader_cli on this Pi")
 
 
+def in_bootloader():
+    return subprocess.run(["lsusb", "-d", "16c0:0478"], capture_output=True).returncode == 0
+
+
 def flash(a):
     """Load the firmware on stdin, then prove it runs: a STATUS must answer as a.role.
     A Teensy keeps its bootloader, so a failed load leaves it recoverable, not dead."""
@@ -273,11 +277,21 @@ def flash(a):
     with tempfile.NamedTemporaryFile(suffix=".hex") as f:
         f.write(data)
         f.flush()
-        serial.Serial(a.port, 134).close()      # 134 baud = "enter the bootloader"
+        if os.path.exists(a.port):
+            try:
+                serial.Serial(a.port, 134).close()  # 134 baud = "enter the bootloader"
+            except (OSError, serial.SerialException):
+                pass                            # a hung firmware: the loader will say so
+        elif not in_bootloader():               # no USB serial: only the button can help
+            raise RuntimeError("no serial port and no bootloader: press the Teensy's button")
         out = ""
         for attempt in range(1, 5):             # the first try usually fails; the next one lands
-            p = subprocess.run([loader, f"--mcu={a.mcu}", "-w", "-v", f.name], env=env,
-                               capture_output=True, text=True, timeout=45)
+            try:
+                p = subprocess.run([loader, f"--mcu={a.mcu}", "-w", "-v", f.name], env=env,
+                                   capture_output=True, text=True, timeout=20)
+            except subprocess.TimeoutExpired:
+                out = "the bootloader never appeared"
+                continue
             out = (p.stdout + p.stderr).strip()[-300:]
             if p.returncode == 0:
                 break
@@ -301,7 +315,8 @@ def flash(a):
             except (OSError, TimeoutError):
                 pass
         time.sleep(0.5)
-    raise RuntimeError("the board did not come back after flashing")
+    raise RuntimeError("the board did not answer STATUS after flashing (custom firmware "
+                       "must keep the serial commands)")
 
 
 def main():

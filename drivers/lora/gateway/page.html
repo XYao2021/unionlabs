@@ -46,6 +46,11 @@
   @media (max-width: 900px) { main { grid-template-columns: minmax(0, 1fr); padding: 12px 16px 40px; } header { padding: 16px 16px 4px; } }
   section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
   section.wide { grid-column: 1 / -1; }
+  .cf-bar { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; margin: 8px 0; }
+  #cf-code { width: 100%; box-sizing: border-box; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--ink); background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; resize: vertical; overflow: auto; }
+  .cf-use { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
+  .cf-use input { width: auto; flex: none; }
+  #cf-log { white-space: pre-wrap; overflow: auto; }
   h2 { font-size: 15px; margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
   h3 { font-size: 14px; margin: 0 0 2px; }
   table { width: 100%; border-collapse: collapse; font-size: 14px; }
@@ -152,6 +157,7 @@
         <button class="danger" type="button" id="stop" hidden>Stop</button>
         <span class="hint" id="air"></span>
       </div>
+      <p class="hint"><a href="#custom">Edit the Arduino code</a> <span id="cf-job"></span></p>
       <p class="err" id="formerr"></p>
     </form>
   </section>
@@ -185,6 +191,25 @@
       <div class="logs" id="logs"></div>
     </details>
     <p><a id="download" href="#">Download this job (JSON)</a></p>
+  </section>
+
+  <section class="wide" id="custom">
+    <h2>Arduino code</h2>
+    <p class="hint">Edit the Arduino code, compile it, and tick it for this job. It runs for one job, and the board then gets its own firmware back. Keep the serial commands (STATUS, SET, START, STOP) working, because the gateway drives the board with them. If USB stops working, someone must press the Teensy's button.</p>
+    <div class="cf-bar">
+      <div class="seg" role="radiogroup" aria-label="Firmware side">
+        <label><input type="radio" name="cf_side" form="job" value="tx" checked><span>TX code</span></label>
+        <label><input type="radio" name="cf_side" form="job" value="rx"><span>RX code</span></label>
+      </div>
+      <label>File <select id="cf-file"></select></label>
+      <button type="button" id="cf-reset">Load original</button>
+      <button type="button" id="cf-compile">Compile</button>
+    </div>
+    <textarea id="cf-code" spellcheck="false" wrap="off" aria-label="Firmware source" rows="18"></textarea>
+    <p class="hint" id="cf-state"></p>
+    <label class="cf-use"><input type="checkbox" id="cf-use-tx" disabled> Use custom TX firmware in this job</label>
+    <label class="cf-use"><input type="checkbox" id="cf-use-rx" disabled> Use custom RX firmware in this job</label>
+    <pre id="cf-log" hidden></pre>
   </section>
 
   <section class="wide">
@@ -233,7 +258,13 @@ async function loadPis(refresh) {
       : p.access === "ok" ? [p.error || "no answer", "bad"] : [p.access || "unknown", "bad"];
     const away = p.home_role && p.role && p.role !== p.home_role && !p.busy ? ` (own: ${p.home_role})` : "";
     const b = p.board ? `SF${p.board.sf} · ${p.board.bw / 1000} kHz · ${p.board.cr}${p.board.pow ? " · " + p.board.pow + " dBm" : ""}` : "";
-    tr.append(el("td", {}, p.name), el("td", {}, p.ip), el("td", {class: st[1]}, st[0]), el("td", {}, (p.role || "—") + away), el("td", {class: "muted"}, b));
+    const last = el("td", {class: "muted"}, p.repair_reason ? `Press the Teensy's button, then Retry. ${p.repair_reason}` : b);
+    if (p.access === "needs repair") {
+      const btn = el("button", {type: "button"}, "Retry restore");
+      btn.onclick = () => repairPi(p.name, btn);
+      last.append(" ", btn);
+    }
+    tr.append(el("td", {}, p.name), el("td", {}, p.ip), el("td", {class: st[1]}, st[0]), el("td", {}, (p.role || "—") + away), last);
     body.append(tr);
   }
   if (!pis.length) body.append(Object.assign(el("tr"), {innerHTML: '<td colspan="5" class="muted">No Pis found.</td>'}));
@@ -258,6 +289,74 @@ function fillRoles() {
 form.elements.tx.addEventListener("change", fillRoles);
 form.elements.rx.addEventListener("change", fillRoles);
 
+async function repairPi(name, btn) {
+  btn.disabled = true; btn.textContent = "Restoring…";
+  try {
+    const r = await fetch(`/api/pis/${name}/repair`, {method: "POST"});
+    if (!r.ok) $("#formerr").textContent = (await r.json()).error;
+  } catch (e) { $("#formerr").textContent = "The gateway did not answer."; }
+  loadPis(true);
+}
+
+/* ── custom firmware: one editable copy of the code per side ───────── */
+const cf = {tx: null, rx: null};    // {main, files, active, build, mcu}
+const cfSide = () => form.elements.cf_side.value;
+const cfPi = side => pis.find(p => p.name === form.elements[side].value);
+
+async function cfLoad(side, reset) {
+  if (cf[side] && !reset) return;
+  const r = await fetch("/api/source?role=" + side), j = await r.json();
+  if (!r.ok) { $("#cf-state").textContent = j.error; return; }
+  cf[side] = {main: j.main, files: j.files, active: j.main, build: null, mcu: null};
+}
+function cfShow() {
+  const c = cf[cfSide()]; if (!c) return;
+  const s = $("#cf-file"); s.replaceChildren(...Object.keys(c.files).map(n => el("option", {value: n}, n)));
+  s.value = c.active;
+  $("#cf-code").value = c.files[c.active];
+  cfStatus();
+}
+function cfStatus() {
+  const side = cfSide(), c = cf[side];
+  for (const k of ["tx", "rx"]) {
+    const b = cf[k] && cf[k].build, box = $("#cf-use-" + k);
+    box.disabled = !b; if (!b) box.checked = false;
+  }
+  cfJob();
+  $("#cf-state").textContent = !c ? "" : c.build ? `${side.toUpperCase()} code compiled for ${c.mcu}, build ${c.build}.` : `${side.toUpperCase()} code not compiled yet.`;
+}
+function cfJob() {
+  const on = ["tx", "rx"].filter(k => $("#cf-use-" + k).checked).map(k => k.toUpperCase());
+  $("#cf-job").textContent = on.length ? `This job will use custom ${on.join(" and ")} firmware.` : "";
+}
+function cfEdited() {
+  const c = cf[cfSide()]; if (!c) return;
+  c.files[c.active] = $("#cf-code").value;
+  c.build = null; cfStatus();
+}
+$("#cf-code").addEventListener("input", cfEdited);
+$("#cf-file").addEventListener("change", e => { const c = cf[cfSide()]; c.active = e.target.value; cfShow(); });
+document.querySelectorAll('input[name="cf_side"]').forEach(r => r.addEventListener("change", async () => { await cfLoad(cfSide()); cfShow(); }));
+["cf-use-tx", "cf-use-rx"].forEach(id => $("#" + id).addEventListener("change", cfJob));
+$("#cf-reset").onclick = async () => { await cfLoad(cfSide(), true); cfShow(); };
+$("#cf-compile").onclick = async () => {
+  const side = cfSide(), c = cf[side], pi = cfPi(side), log = $("#cf-log"), btn = $("#cf-compile");
+  if (!c) return;
+  if (!pi || !pi.mcu) { $("#cf-state").textContent = `Choose the ${side.toUpperCase()} Pi first: the code is compiled for its board.`; return; }
+  btn.disabled = true; btn.textContent = "Compiling…"; log.hidden = true;
+  $("#cf-state").textContent = `Compiling for ${pi.name} (${pi.mcu}). This can take a few minutes.`;
+  try {
+    const r = await fetch("/api/compile", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({role: side, mcu: pi.mcu, files: c.files})});
+    const j = await r.json();
+    log.textContent = j.log || j.error || ""; log.hidden = !log.textContent;
+    c.build = j.ok ? j.id : null; c.mcu = j.ok ? j.mcu : null;
+    cfStatus();
+    if (j.ok) { $("#cf-use-" + side).checked = true; cfJob(); }
+    else $("#cf-state").textContent = "Compile failed: see the log below.";
+  } catch (e) { $("#cf-state").textContent = "The gateway did not answer."; }
+  btn.disabled = false; btn.textContent = "Compile";
+};
+
 async function airtime() {
   const f = form.elements;
   const q = new URLSearchParams({sf: f.sf.value, bw: f.bw.value, cr: f.cr.value, size: f.size.value});
@@ -276,6 +375,13 @@ form.addEventListener("submit", async ev => {
   ev.preventDefault();
   $("#formerr").textContent = "";
   const body = Object.fromEntries(new FormData(form));
+  delete body.cf_side;
+  for (const side of ["tx", "rx"]) {
+    if (!$("#cf-use-" + side).checked) continue;
+    const pi = cfPi(side), c = cf[side];
+    if (!pi || pi.mcu !== c.mcu) { $("#formerr").textContent = `${pi ? pi.name : "That Pi"} is a different board: compile the ${side.toUpperCase()} code again.`; return; }
+    body["custom_" + side] = c.build;
+  }
   $("#run").disabled = true;
   try {
     const r = await fetch("/api/jobs", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
@@ -479,12 +585,12 @@ function render(m) {
   lineChart("#c-rssi", pts, "rssi_dbm", "dBm", xMax);
   lineChart("#c-snr", pts, "snr_db", "dB", xMax);
   renderMap(m, st);
-  if ($("details").open) renderLogs(m);
+  if ($("#result details").open) renderLogs(m);
   const live = !(v.state === "done" || v.state === "failed");
   $("#stop").hidden = !live; $("#run").disabled = live;
   if (!live) { $("#stop").disabled = false; $("#stop").textContent = "Stop"; }
 }
-$("details").addEventListener("toggle", () => cur && cur.view && renderLogs(cur));
+$("#result details").addEventListener("toggle", () => cur && cur.view && renderLogs(cur));
 window.addEventListener("resize", () => cur && cur.view && render(cur));
 
 async function watch(id) {
@@ -519,7 +625,7 @@ async function loadJobs() {
 }
 
 $("#refresh").onclick = () => loadPis(true);
-syncStopBy(); loadPis(false); loadJobs();
+syncStopBy(); loadPis(false); loadJobs(); cfLoad("tx").then(cfShow);
 </script>
 </body>
 </html>

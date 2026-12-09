@@ -112,7 +112,7 @@ class LoRaChannel:
         self.msg_id = (self.msg_id + 1) & 0xFF
         frames = framing.fragment(buf, self.msg_id, self.tx.mtu)
         asm = framing.Reassembler()
-        airtime, retx, snrs, ok = 0.0, 0, [], True
+        airtime, retx, snrs, rssis, ok = 0.0, 0, [], [], True
 
         for frame in frames:
             for attempt in range(self.max_attempts):
@@ -127,6 +127,7 @@ class LoRaChannel:
                     continue
                 asm.add(p["msg_id"], p["idx"], p["n_frags"], p["payload"])
                 snrs.append(got[1])
+                rssis.append(got[2])
                 break
             else:
                 ok = False                         # this fragment never got through
@@ -143,7 +144,8 @@ class LoRaChannel:
         info = dict(crc_ok=bool(crc_ok), ber=0.0 if crc_ok else 1.0,
                     frags=len(frames), retx=retx, airtime_ms=round(airtime, 1),
                     sf=self.tx.sf,
-                    snr_db=(sum(snrs) / len(snrs) if snrs else None))
+                    snr_db=(sum(snrs) / len(snrs) if snrs else None),
+                    rssi_dbm=(sum(rssis) / len(rssis) if rssis else None))
         if self.verbose:
             print(f"    [lora] {len(buf)}B -> {len(frames)} frags, retx={retx}, "
                   f"airtime={airtime/1000:.2f}s, ok={crc_ok}")
@@ -209,6 +211,15 @@ class LoRaLink:
         print(f"[lora] {role} node {self.me} -> peer {self.peer} | {backend} | "
               f"SF{self.radio.sf} BW{self.radio.bw_hz} CR4/{self.radio.cr}")
 
+    # Per-message channel state (SNR, RSSI, airtime, retx) for whoever displays it --
+    # union/console.py in the user view. The driver reports; it decides nothing about
+    # what is shown.
+    on_metrics = None
+
+    def _metrics(self, info):
+        if self.on_metrics is not None:
+            self.on_metrics(info)
+
     def _send(self, app, arr):
         self.msg_id = (self.msg_id + 1) & 0xFF
         buf = self._Codec.pack(app.spec.check(arr))
@@ -218,10 +229,17 @@ class LoRaLink:
         if self.verbose:
             print(f"    [lora] sent {len(buf)}B in {info['frags']} frags, "
                   f"retx={info['retx']}, airtime={info['airtime_ms']/1000:.1f}s, ok={ok}")
+        self._metrics(dict(crc_ok=bool(ok), frags=info["frags"], retx=info["retx"],
+                           airtime_ms=info["airtime_ms"], sf=self.radio.sf))
         return ok
 
     def _recv(self, app, timeout):
         data, info = framing.recv_message(self.radio, timeout=timeout, me=self.me)
+        snr, rssi = info.get("snr") or [], info.get("rssi") or []
+        self._metrics(dict(crc_ok=data is not None, frags=info.get("frags"),
+                           airtime_ms=info.get("airtime_ms"), sf=self.radio.sf,
+                           snr_db=(sum(snr) / len(snr) if snr else None),
+                           rssi_dbm=(sum(rssi) / len(rssi) if rssi else None)))
         if data is None:
             return None
         return self._unpack(data, app.spec)

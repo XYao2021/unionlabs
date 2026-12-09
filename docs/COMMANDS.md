@@ -396,7 +396,7 @@ the same file, saying only which node it is. The examples live in
 
 Across machines, listeners are published for you — `./run.sh ports` prints the block to
 paste into the node's `advertise`, because a NodePort renumbers the port: what a node
-binds (5599) is not what callers dial (35999). `fl-star-crossnode.json` is that shape.
+binds (5599) is not what callers dial (35999). `fl-star-crossnode.jsonc` is that shape.
 
 The file format, each node's `radio`/`ports`/`advertise` blocks, the per-link media and
 how a relay's two hops are read are specified once in

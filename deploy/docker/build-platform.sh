@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # build-platform.sh — build the platform-faithful unionlabs image and export the tar.
-#   ./build-platform.sh            # linux/amd64 + export
-#   ./build-platform.sh --native   # local-arch quick look, no export
+#   ./build-platform.sh                   # P2P over USRP          -> unionlabs-platform
+#   TAILNET_KEY_FILE=... ./build-platform.sh --lora
+#                                         # + LoRa Gateway app     -> unionlabs-platform-lora
+#   ./build-platform.sh [--lora] --native # local-arch quick look, no export
+#
+# TWO IMAGES, ONE Dockerfile (LORA_GATEWAY build arg). The P2P image has no Tailscale,
+# no tailnet key and no LoRa Gateway icon; --lora adds them. They share every heavy
+# layer, so building both costs little more than building one.
 #
 # THE EXPORT FORMAT IS LOAD-BEARING. Two independent things can make an image the
 # testbed refuses to run, and each cost a day to find. Both are settled here; the
@@ -29,9 +35,17 @@
 # with no unknown/unknown entry, over application/vnd.oci.image.layer.v1.tar+gzip layers.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-IMAGE="${IMAGE:-unionlabs-platform}"
-EXPORT=1; NATIVE=0
-[ "${1:-}" = "--native" ] && { NATIVE=1; EXPORT=0; }
+EXPORT=1; NATIVE=0; LORA=0
+for arg in "$@"; do
+  case "$arg" in
+    --native) NATIVE=1; EXPORT=0 ;;
+    --lora)   LORA=1 ;;
+    *) echo "unknown option '$arg' (--lora, --native)" >&2; exit 2 ;;
+  esac
+done
+if [ "$LORA" = 1 ]; then IMAGE="${IMAGE:-unionlabs-platform-lora}"
+else IMAGE="${IMAGE:-unionlabs-platform}"; fi
+echo ">> image: $IMAGE ($([ "$LORA" = 1 ] && echo 'P2P + LoRa Gateway' || echo 'P2P over USRP, no LoRa Gateway'))"
 REPO_URL="${UNIONLABS_REPO:-https://github.com/XYao2021/unionlabs.git}"
 SLUG="$(sed -E 's#^https://github.com/##; s#\.git$##' <<<"$REPO_URL")"
 REF="${UNIONLABS_REF:-main}"
@@ -41,13 +55,19 @@ COMMON=(--provenance=false --sbom=false
         -f Dockerfile.platform
         --build-arg "UNIONLABS_REPO=$REPO_URL" --build-arg "UNIONLABS_REF=$REF"
         --build-arg "UNIONLABS_REFS_URL=https://api.github.com/repos/${SLUG}/git/refs/heads/${REF}"
+        --build-arg "LORA_GATEWAY=$LORA"
         -t "$IMAGE")
 
 # The tailnet key for the LoRa gateway (deploy/workspace/lora-tailnet.sh). Passed as a
 # build SECRET, never a build arg, so it is not in the image history or in git. Point
 # TAILNET_KEY_FILE at a file holding the OAuth client secret; unset = sessions do not
 # join the tailnet. LORA_GATEWAY_URL overrides where the launcher points.
-if [ -n "${TAILNET_KEY_FILE:-}" ]; then
+if [ "$LORA" != 1 ]; then
+  [ -n "${TAILNET_KEY_FILE:-}" ] && echo ">> TAILNET_KEY_FILE ignored: the P2P image has no LoRa Gateway (use --lora)"
+  TAILNET_KEY_FILE=""
+fi
+if [ "$LORA" != 1 ]; then :
+elif [ -n "${TAILNET_KEY_FILE:-}" ]; then
   [ -s "$TAILNET_KEY_FILE" ] || { echo "TAILNET_KEY_FILE=$TAILNET_KEY_FILE is empty or missing" >&2; exit 1; }
   case "$(head -c 6 "$TAILNET_KEY_FILE")" in
     tskey-) ;;
@@ -61,7 +81,7 @@ if [ -n "${TAILNET_KEY_FILE:-}" ]; then
 else
   echo ">> tailnet key: none -- sessions will not join the tailnet (set TAILNET_KEY_FILE)"
 fi
-[ -n "${LORA_GATEWAY_URL:-}" ] && COMMON+=(--build-arg "LORA_GATEWAY_URL=$LORA_GATEWAY_URL")
+[ "$LORA" = 1 ] && [ -n "${LORA_GATEWAY_URL:-}" ] && COMMON+=(--build-arg "LORA_GATEWAY_URL=$LORA_GATEWAY_URL")
 
 if [ "$NATIVE" = 1 ]; then
   docker buildx build --load "${COMMON[@]}" .

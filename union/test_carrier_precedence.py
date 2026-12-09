@@ -147,7 +147,7 @@ def main():
         bare = os.path.join(tmp, "empty")           # exists, holds no survey
         os.makedirs(bare, exist_ok=True)
         pinned = os.path.join(REPO, "deploy", "workspace", "topologies",
-                              "echo-pair-x310.json")
+                              "echo-pair-x310.jsonc")
         unpinned = strip_carrier(pinned, os.path.join(tmp, "echo-pair-nofreq.json"))
         node = ("--topology", pinned, "--node", "rx")
 

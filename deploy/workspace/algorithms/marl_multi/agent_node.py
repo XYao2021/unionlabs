@@ -255,6 +255,10 @@ def main(argv):
     a.add_argument("--scheme", default="QPSK")
     a.add_argument("--tx-subdev", default="A:A", help="B210=A:A")
     a.add_argument("--tx-ant", default="TX/RX")
+    a.add_argument("--tx-freq", type=float, default=915e6,
+                   help="carrier this agent transmits on, in Hz — MUST equal ap_multi.py "
+                        "--rx-freq (default 915e6, the B210 rig; an X310 on vert2450 "
+                        "wants e.g. 2400e6)")
     a.add_argument("--sample-rate", type=float, default=None,
                    help="tx_rate == rx_rate; set to an N210-exact rate (e.g. 2e6) when the AP is an N210")
     a.add_argument("--symbol-rate", type=float, default=None,
@@ -275,7 +279,7 @@ def main(argv):
         # PHY overrides threaded to the agent's WarmSource (-> marl_phy._phy). Defaults
         # match today's behavior; set --sample-rate/--symbol-rate for an N210 AP link.
         phy_opts = dict(tx_subdev=args.tx_subdev, tx_ant=args.tx_ant,
-                        packet_bytes=args.bytes_length)
+                        freq=args.tx_freq, packet_bytes=args.bytes_length)
         if args.sample_rate is not None:
             phy_opts["tx_rate"] = args.sample_rate
             phy_opts["rx_rate"] = args.sample_rate      # source_arq checks rx_rate==tx_rate

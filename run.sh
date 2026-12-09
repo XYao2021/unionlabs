@@ -19,6 +19,18 @@
 #   ./run.sh list                              # list available algorithms + their roles
 #   ./run.sh --help                            # this help + every option
 #
+# WHAT THE TERMINAL SHOWS (--view). By default only the algorithm's own output and one
+# [channel] line per transfer (SNR, RSSI, CQI, EVM, BER, airtime: whatever the PHY
+# measures). The platform's and the modem's output goes to a debug log named at the end;
+# errors always show. Three independent switches:
+#   --phy-log on|off              every C++ PHY line ([ACQ] [SYNC] [MODULATION] ...) on
+#                                 the terminal too, platform lines still in the log
+#                                 (or UNION_PHY_LOG=on)
+#   --channel-report every|summary|off   the platform's [channel] lines
+#   --view full                   everything, as before (or UNION_VIEW=full)
+# Your algorithm's own output is always shown.
+# union/console.py is that layer; docs/HOW_TO_ADD_ALGORITHM.md "What you see".
+#
 # THE WIRING OF A WHOLE EXPERIMENT (--topology <file>). Instead of typing each node's
 # radio, ports and hosts on every machine, put them in ONE file that every node reads —
 # /workspace/experiments/topologies/<name>.json — and tell each node which one it is:
@@ -161,6 +173,9 @@ if [ "${1:-}" = "radio" ]; then
   # them as flags: same modem run, same roles, one place the rig is written down.
   # It RUNS, like every other subcommand here; --dry-run prints the command and the
   # modem line it resolves to without opening a radio.
+  # The user view applies here too (union/console.py): per-chunk channel state, the
+  # decoded message and the source's totals on screen, UHD and modem chatter in a
+  # debug log. --view full (or UNION_VIEW=full) shows everything; --dry-run never filters.
   # That is NOT the same as `--algo ... --topology ...`, which runs an algorithm and
   # therefore needs the TCP reply leg phy_link.RadioRoundTrip is built around.
   shift
@@ -228,7 +243,15 @@ case " $* " in
 esac
 
 CMD=(python3 "$RUN" "${DEF[@]}" "$@")
-echo ">> ${CMD[*]}"
+# The command line is platform output: shown in the full view, and otherwise written
+# to the top of the user view's debug log by run_algo itself (union/console.py).
+VIEW="${UNION_VIEW:-user}"
+case " $* " in
+  *" --view full "*|*" --view=full "*) VIEW=full ;;
+  *" --view user "*|*" --view=user "*) VIEW=user ;;
+esac
+case " $* " in *" --print-plan "*) VIEW=full ;; esac
+[ "$VIEW" = full ] && echo ">> ${CMD[*]}"
 if [ "$NEED_PYPHY" = 1 ]; then
   export PYTHONPATH="$HERE/drivers/usrp/bindings${PYTHONPATH:+:$PYTHONPATH}"
   [ "$(uname)" = "Darwin" ] && exec arch -x86_64 "${CMD[@]}"   # macOS: pyphy is x86_64
