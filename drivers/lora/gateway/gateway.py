@@ -55,10 +55,12 @@ RX_TAIL_S = 2.0             # RX keeps listening this long after the TX stops
 # boards named here are ever flashed, and only with these exact files (--firmware, the
 # LoRa_Sensing backup folder; checked by md5 at startup). Adding a Pi here needs its board
 # type and its own firmware confirmed first: another MCU needs another build.
-FLASHABLE = {"raspberrypi-02": ("TEENSY40", "tx"),      # pi name -> (board, its own role)
+FLASHABLE = {"raspberrypi-01": ("TEENSY41", "tx"),      # UART carrier board (PORTS), 2026-12-16
+             "raspberrypi-02": ("TEENSY40", "tx"),      # pi name -> (board, its own role)
              "raspberrypi-03": ("TEENSY40", "rx"),      # 02-05: USB bcdDevice 0279 = Teensy 4.0,
              "raspberrypi-04": ("TEENSY40", "rx"),      # roles from their firmware (2026-12-03)
              "raspberrypi-05": ("TEENSY40", "rx"),
+             "raspberrypi-06": ("TEENSY41", "rx"),      # USB bcdDevice 0280 = Teensy 4.1 (2026-12-16)
              "raspberrypi-07": ("TEENSY40", "rx"),
              "raspberrypi-08": ("TEENSY40", "tx"),
              "raspberrypi-09": ("TEENSY41", "tx"),
@@ -68,6 +70,18 @@ FIRMWARE = {("TEENSY40", "rx"): ("pi07/rx_acc.hex", "9ea8f6c14cc36626a25ed70ffe4
             ("TEENSY40", "tx"): ("pi08/sx1276_sweep_tx_period_t40.hex", "324eba491922f8fb376927ae9f4c349f"),
             ("TEENSY41", "rx"): ("pi09/rx_acc_t41.hex", "e529f01c6939fa6c0834add1a7dcffc2"),
             ("TEENSY41", "tx"): ("pi09/sx1276_sweep_tx_follow_t41.hex", "b96335ee462cbb11e8435faa98968877")}
+# HOW THE PI TALKS TO ITS BOARD, when it is not USB serial (/dev/ttyACM0). On our
+# carrier board the Teensy's Serial1 (pins 0/1) is wired to the Pi's UART (GPIO14/15),
+# so commands never use USB: the board runs a build with `#define Serial Serial1`, and
+# the Pi's serial console must be off (cmdline.txt, serial-getty@ttyS0).
+PORTS = {"raspberrypi-01": "/dev/serial0"}     # pi name -> port; absent = /dev/ttyACM0
+# Such a board CAN still swap roles if its USB cable stays connected: it is flashed over
+# USB (FLASH_PORT) with the UART builds below -- the standard sketches compiled with
+# `#define Serial Serial1` -- and checked over the UART. Custom firmware is refused on it
+# (a user's sketch talks on USB Serial, so the gateway would lose the board).
+FLASH_PORT = "/dev/ttyACM0"
+FIRMWARE_UART = {("TEENSY41", "tx"): ("uart/tx_uart_t41.hex", "7de0ce9fcecd70aa4dad356ed71201dd"),
+                 ("TEENSY41", "rx"): ("uart/rx_uart_t41.hex", "008caaf41ff854a33a3ae9303a07ddec")}
 UNAVAILABLE = "unavailable for the test"
 NEEDS_REPAIR = "needs repair"
 
@@ -141,6 +155,17 @@ class Fleet:
                 if hashlib.md5(data).hexdigest() != md5:
                     raise SystemExit(f"{path} is not the expected build (md5 differs)")
                 self.firmware[key] = data
+        self.firmware_uart = {}             # the same, for boards on a UART (PORTS)
+        if firmware_dir:
+            for key, (path, md5) in FIRMWARE_UART.items():
+                full = os.path.join(firmware_dir, path)
+                if not os.path.exists(full):
+                    continue                # no UART builds: those boards keep their role
+                with open(full, "rb") as f:
+                    data = f.read()
+                if hashlib.md5(data).hexdigest() != md5:
+                    raise SystemExit(f"{path} is not the expected build (md5 differs)")
+                self.firmware_uart[key] = data
         # Pis this gateway may touch. Others are listed but never probed or used: their
         # boards may belong to another project, and even a STATUS opens their radio.
         self.enabled = set(enabled) if enabled else None
@@ -163,6 +188,10 @@ class Fleet:
             code = base64.b64encode(f.read()).decode()
         boot = (f"import base64;exec(compile(base64.b64decode('{code}'),"
                 f"'pi_agent.py','exec'))")
+        if pi["name"] in PORTS:
+            args = list(args) + ["--port", PORTS[pi["name"]]]
+            if args and args[0] == "flash":
+                args += ["--flash-port", FLASH_PORT]
         # the remote side runs through a shell: every argument is validated, and quoted
         remote = "python3 -c " + shlex.quote(boot) + " " + " ".join(shlex.quote(str(a)) for a in args)
         return cmd + [f"pi{num}@{pi['ip']}", remote]
@@ -251,6 +280,10 @@ class Fleet:
                 json.dump(self.repairs, f, indent=1)
 
     def can_swap(self, name):
+        if name in PORTS:                   # a UART board needs its own builds, both roles
+            mcu = FLASHABLE.get(name, (None,))[0]
+            if not all((mcu, r) in self.firmware_uart for r in ("tx", "rx")):
+                return False
         return (bool(self.firmware) and name in FLASHABLE and self.allowed(name)
                 and name not in self.repairs)
 
@@ -280,6 +313,11 @@ class Fleet:
     def flash(self, pi, role, log, data=None):
         """Load a role's firmware, or `data`, a user's build compiled for this board."""
         mcu = FLASHABLE[pi["name"]][0]      # KeyError = refuse: never flash an unlisted Pi
+        if pi["name"] in PORTS:
+            if data:
+                raise RuntimeError(f"{pi['name']} talks over a UART: custom firmware is not "
+                                   f"supported on it")
+            data = self.firmware_uart[(mcu, role)]
         self.agent(pi, ["flash", "--role", role, "--mcu", mcu], log,
                    stdin=data or self.firmware[(mcu, role)], timeout=120)
 
@@ -553,6 +591,9 @@ def validate(body, fleet, request_ctx, builder=None):
         if meta["role"] != want:
             raise ValueError(f"build {build_id} is {meta['role'].upper()} firmware, not {want.upper()}")
         for p in group:
+            if p["name"] in PORTS:
+                raise ValueError(f"{p['name']} talks to its board over a UART: custom "
+                                 f"firmware is not supported on it")
             if not fleet.can_swap(p["name"]):
                 raise ValueError(f"{p['name']} cannot take custom firmware")
             if meta["mcu"] != p["mcu"]:

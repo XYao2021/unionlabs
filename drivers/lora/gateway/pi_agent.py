@@ -70,6 +70,7 @@ def port_holders(port):
     """Processes that already have `port` open. Two openers would split the serial
     stream between them, silently corrupting both -- so a held port is refused."""
     me, held = os.getpid(), []
+    real = os.path.realpath(port)         # /dev/serial0 is a link: fds point at /dev/ttyS0
     # Asked directly, because the scan below skips any process it cannot read, and it
     # missed blora-hub on pi09. That service also comes back by itself on a reboot.
     for svc in PORT_SERVICES:
@@ -82,7 +83,7 @@ def port_holders(port):
             held.append(f"service {svc}")
     for fd in glob.glob("/proc/[0-9]*/fd/*"):
         try:
-            if os.readlink(fd) != port:
+            if os.readlink(fd) not in (port, real):
                 continue
             pid = int(fd.split("/")[2])
             if pid == me:
@@ -265,10 +266,16 @@ def in_bootloader():
 
 def flash(a):
     """Load the firmware on stdin, then prove it runs: a STATUS must answer as a.role.
-    A Teensy keeps its bootloader, so a failed load leaves it recoverable, not dead."""
-    held = port_holders(a.port)
-    if held:
-        raise RuntimeError(f"{a.port} is in use ({'; '.join(held)}) -- not flashing")
+    A Teensy keeps its bootloader, so a failed load leaves it recoverable, not dead.
+
+    A board that talks over the Pi's UART (--port /dev/serial0) is still FLASHED over
+    USB (--flash-port /dev/ttyACM0, its USB serial, used only for the 134-baud reboot
+    into the bootloader); the STATUS that proves the new firmware is asked on --port."""
+    fport = a.flash_port or a.port
+    for port in dict.fromkeys((a.port, fport)):
+        held = port_holders(port)
+        if held:
+            raise RuntimeError(f"{port} is in use ({'; '.join(held)}) -- not flashing")
     data = sys.stdin.buffer.read()
     if not data.startswith(b":"):
         raise RuntimeError("what arrived is not an Intel hex file")
@@ -277,13 +284,14 @@ def flash(a):
     with tempfile.NamedTemporaryFile(suffix=".hex") as f:
         f.write(data)
         f.flush()
-        if os.path.exists(a.port):
+        if os.path.exists(fport):
             try:
-                serial.Serial(a.port, 134).close()  # 134 baud = "enter the bootloader"
+                serial.Serial(fport, 134).close()   # 134 baud = "enter the bootloader"
             except (OSError, serial.SerialException):
                 pass                            # a hung firmware: the loader will say so
         elif not in_bootloader():               # no USB serial: only the button can help
-            raise RuntimeError("no serial port and no bootloader: press the Teensy's button")
+            raise RuntimeError(f"no {fport} and no bootloader: is the Teensy's USB cable "
+                               f"connected? Otherwise press the Teensy's button")
         out = ""
         for attempt in range(1, 5):             # the first try usually fails; the next one lands
             try:
@@ -299,6 +307,8 @@ def flash(a):
         else:
             raise RuntimeError(f"loader failed 4 times: {out}")
     end = time.time() + 20                      # the port returns once the new firmware boots
+    if fport != a.port:
+        time.sleep(2)                           # the UART is always there: let the firmware boot
     while time.time() < end:
         if os.path.exists(a.port):
             try:
@@ -326,6 +336,8 @@ def main():
     ap.add_argument("--mcu", choices=["TEENSY40", "TEENSY41"], help="flash: the board type")
     ap.add_argument("--state", help="apply: JSON from an earlier STATUS")
     ap.add_argument("--port", default=PORT)
+    ap.add_argument("--flash-port", default=None,
+                    help="flash: the USB serial to reboot through, when --port is a UART")
     ap.add_argument("--sf", type=int, default=9)
     ap.add_argument("--bw", type=int, default=125000)
     ap.add_argument("--cr", type=int, default=5)
