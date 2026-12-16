@@ -348,6 +348,13 @@ RUN if [ "$LORA_GATEWAY" = 1 ]; then \
         'exec /usr/local/bin/google-chrome --new-window file:///tmp/lora-tailnet.log' \
         > /usr/local/bin/lora-gateway \
    && chmod +x /usr/local/bin/lora-gateway \
+   && printf '%s\n' '#!/bin/sh' \
+        '# lora: the LoRa Gateway from a terminal (drivers/lora/gateway/lora_cli.py).' \
+        '# The Desktop copy wins, so an edit there takes effect without a rebuild.' \
+        'f=/root/Desktop/unionlabs/drivers/lora/gateway/lora_cli.py' \
+        '[ -f "$f" ] || f=/opt/unionlabs/drivers/lora/gateway/lora_cli.py' \
+        'exec python3 "$f" "$@"' > /usr/local/bin/lora \
+   && chmod +x /usr/local/bin/lora \
    && printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=LoRa Gateway' \
         'Comment=Run point-to-point tests on the LoRa Pis' \
         'Exec=/usr/local/bin/lora-gateway' 'Icon=network-wireless' 'Terminal=false' \

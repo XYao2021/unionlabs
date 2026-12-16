@@ -10,7 +10,8 @@
     --bg: #f6f7f9; --panel: #fcfcfb; --ink: #0b0b0b; --muted: #52514e; --faint: #8a8984;
     --line: #e3e2de; --grid: #ecebe7; --code: #f0efec;
     --accent: #2a62d4; --accent-ink: #ffffff;
-    --series-1: #2a78d6;
+    --series-1: #257de0;
+    --rx-1: #257de0; --rx-2: #00b894; --rx-3: #6a4ce2; --rx-4: #ee7fac;
     --good: #0ca30c; --serious: #ec835a; --critical: #d03b3b; --pending: #c9c8c2;
     --ok-text: #006300; --bad-text: #b3261e; --warn-text: #8a5a00;
   }
@@ -20,7 +21,8 @@
       --bg: #121211; --panel: #1a1a19; --ink: #f0efec; --muted: #c3c2b7; --faint: #8f8e86;
       --line: #2f2f2c; --grid: #262624; --code: #232321;
       --accent: #6d9cff; --accent-ink: #0d1117;
-      --series-1: #3987e5;
+      --series-1: #338ced;
+      --rx-1: #338ced; --rx-2: #00a888; --rx-3: #9887ef; --rx-4: #e24d8b;
       --pending: #45453f;
       --ok-text: #5fcf8e; --bad-text: #ff8a80; --warn-text: #e6b450;
     }
@@ -30,7 +32,8 @@
     --bg: #121211; --panel: #1a1a19; --ink: #f0efec; --muted: #c3c2b7; --faint: #8f8e86;
     --line: #2f2f2c; --grid: #262624; --code: #232321;
     --accent: #6d9cff; --accent-ink: #0d1117;
-    --series-1: #3987e5;
+    --series-1: #338ced;
+    --rx-1: #338ced; --rx-2: #00a888; --rx-3: #9887ef; --rx-4: #e24d8b;
     --pending: #45453f;
     --ok-text: #5fcf8e; --bad-text: #ff8a80; --warn-text: #e6b450;
   }
@@ -112,12 +115,27 @@
         overflow: auto; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre; }
   .pill { font-size: 12px; padding: 1px 9px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); font-weight: 500; }
   a { color: var(--accent); }
+  .rxlist { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 6px 16px; border: 0; margin: 0; padding: 0; min-width: 0; }
+  .rxlist legend { font-size: 13px; color: var(--muted); padding: 0; margin-bottom: 4px; width: 100%; }
+  .rxlist label { display: flex; flex-direction: row; align-items: center; gap: 6px; color: var(--ink); font-size: 14px; }
+  .rxlist input { width: auto; }
+  #board { display: grid; gap: 16px; }
+  .job h2 .grow { flex: 1; }
+  .job h2 .tools { display: flex; gap: 8px; align-items: center; }
+  .rxsw { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+  .joinbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 4px 0 14px; }
+  .joinbar select { width: auto; }
+  .rxtable { margin-bottom: 14px; }
+  .rxtable td.num { font-variant-numeric: tabular-nums; }
+  .maprow h3 { font-size: 13px; margin: 10px 0 4px; }
+  .close { padding: 2px 10px; }
 </style>
 </head>
 <body>
 <header>
-  <h1>LoRa Gateway</h1>
-  <p>Point-to-point test between two Pis. Pick the pair, the radio settings and how long to run; watch it live.</p>
+  <h1>LoRa Gateway <span class="pill" id="grp" hidden></span></h1>
+  <p>One Pi transmits; one or more Pis receive the same broadcast. Several jobs can run at once on different Pis and different channels, each with its own live panel. A receiver can join a running job.</p>
+  <p class="hint" id="grpbar" hidden>This gateway is yours: only you see these Pis and these jobs. <button type="button" id="grprel">Release the Pis and leave</button> <span class="err" id="grperr"></span></p>
 </header>
 <main>
   <section>
@@ -133,7 +151,7 @@
     <h2>New job</h2>
     <form id="job">
       <label>TX Pi <select name="tx" required></select></label>
-      <label>RX Pi <select name="rx" required></select></label>
+      <fieldset class="rxlist" id="rxlist"><legend>Receivers (up to 4, all hear the same broadcast)</legend></fieldset>
       <label>Spreading factor <select name="sf"></select></label>
       <label>Bandwidth <select name="bw"></select></label>
       <label>Coding rate <select name="cr"></select></label>
@@ -152,6 +170,7 @@
         <label id="durwrap">Duration (s) <input name="duration_s" type="number" min="1" max="600" value="30"></label>
         <label id="cntwrap" hidden>Packets <input name="count" type="number" min="1" max="5000" value="100"></label>
       </div>
+      <label class="cf-use" style="grid-column:1/-1;color:var(--ink)"><input type="checkbox" name="share_channel" value="1"> Share the channel with jobs already on it (interference / coexistence test)</label>
       <div class="actions">
         <button class="primary" type="submit" id="run">Run</button>
         <button class="danger" type="button" id="stop" hidden>Stop</button>
@@ -162,36 +181,51 @@
     </form>
   </section>
 
-  <section class="wide" id="result" hidden>
-    <h2><span id="jobtitle">Job</span> <span class="pill" id="jobstate"></span></h2>
-    <div class="progress" aria-hidden="true"><div id="bar"></div></div>
-    <div class="tiles" id="tiles"></div>
-    <p class="err" id="joberr"></p>
-    <div class="charts">
-      <div class="chart" id="c-rssi"><h3>RSSI</h3><p class="sub">received signal strength per packet, dBm</p><svg></svg><div class="tip"></div></div>
-      <div class="chart" id="c-snr"><h3>SNR</h3><p class="sub">signal-to-noise ratio per packet, dB</p><svg></svg><div class="tip"></div></div>
-    </div>
-    <div class="key">
-      <span><i><svg width="14" height="10"><line x1="0" y1="5" x2="14" y2="5" stroke="var(--series-1)" stroke-width="2"/><circle cx="7" cy="5" r="3.5" fill="var(--series-1)" stroke="var(--panel)" stroke-width="1.5"/></svg></i>CRC ok</span>
-      <span><i><svg width="12" height="12"><circle cx="6" cy="6" r="4" fill="none" stroke="var(--serious)" stroke-width="2"/></svg></i>CRC failed (decoded but corrupt)</span>
-    </div>
-    <div class="map" id="map">
-      <h3>Every packet, in send order</h3>
-      <p class="sub hint" style="margin:0 0 6px">one cell per sequence number; hover a cell for its details</p>
-      <canvas></canvas><div class="tip"></div>
-      <div class="key">
-        <span class="badge"><span class="sw" style="background:var(--good)">✓</span>received</span>
-        <span class="badge"><span class="sw" style="background:var(--serious)">!</span>CRC failed</span>
-        <span class="badge"><span class="sw" style="background:var(--critical)">✕</span>lost</span>
-        <span class="badge"><span class="sw" style="background:var(--pending)"></span>sent, not yet seen</span>
-      </div>
-    </div>
-    <details>
-      <summary>Raw logs, by Pi</summary>
-      <div class="logs" id="logs"></div>
-    </details>
-    <p><a id="download" href="#">Download this job (JSON)</a></p>
+  <section class="wide">
+    <h2>Jobs on screen <span class="hint">running jobs open here by themselves; click a recent job to open it</span></h2>
+    <p class="muted" id="board-empty">Nothing running. Start a job, or open one from Recent jobs.</p>
+    <div id="board"></div>
   </section>
+
+  <template id="tpl-job">
+    <section class="job">
+      <h2><span class="title">Job</span> <span class="pill state"></span><span class="grow"></span>
+        <span class="tools"><button class="danger stop" type="button">Stop</button>
+        <a class="download" href="#">JSON</a>
+        <button class="close" type="button" title="Close this panel" aria-label="Close this panel">✕</button></span></h2>
+      <div class="progress" aria-hidden="true"><div class="bar"></div></div>
+      <div class="tiles"></div>
+      <p class="err joberr"></p>
+      <p class="warn shared" hidden></p>
+      <div class="scroll"><table class="rxtable">
+        <thead><tr><th>Receiver</th><th>State</th><th>Delivered</th><th>CRC failures</th><th>RSSI, mean</th><th>SNR, mean</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+      <div class="joinbar"><label class="hint" style="display:flex;flex-direction:row;gap:8px;align-items:center">Add a receiver <select class="joinsel"></select></label>
+        <button type="button" class="join">Join</button><span class="hint joinmsg"></span></div>
+      <div class="charts">
+        <div class="chart c-rssi"><h3>RSSI</h3><p class="sub">received signal strength per packet, dBm</p><svg></svg><div class="tip"></div></div>
+        <div class="chart c-snr"><h3>SNR</h3><p class="sub">signal-to-noise ratio per packet, dB</p><svg></svg><div class="tip"></div></div>
+      </div>
+      <div class="key serieskey"></div>
+      <div class="map">
+        <h3>Every packet, in send order, per receiver</h3>
+        <p class="sub hint" style="margin:0 0 6px">one cell per sequence number; hover a cell for its details</p>
+        <div class="maps"></div><div class="tip"></div>
+        <div class="key">
+          <span class="badge"><span class="sw" style="background:var(--good)">✓</span>received</span>
+          <span class="badge"><span class="sw" style="background:var(--serious)">!</span>CRC failed</span>
+          <span class="badge"><span class="sw" style="background:var(--critical)">✕</span>lost</span>
+          <span class="badge"><span class="sw" style="background:var(--pending)"></span>sent, not yet seen</span>
+          <span class="badge"><span class="sw" style="background:none;border:1px dashed var(--faint)"></span>sent before this receiver joined</span>
+        </div>
+      </div>
+      <details>
+        <summary>Raw logs, by Pi</summary>
+        <div class="logs"></div>
+      </details>
+    </section>
+  </template>
 
   <section class="wide" id="custom">
     <h2>Arduino code</h2>
@@ -215,8 +249,8 @@
   <section class="wide">
     <h2>Recent jobs</h2>
     <div class="scroll"><table>
-      <thead><tr><th>Job</th><th>TX → RX</th><th>SF / BW / CR / dBm</th><th>Ran for</th><th>State</th><th>Delivered</th></tr></thead>
-      <tbody id="jobs"><tr><td colspan="6" class="muted">None yet.</td></tr></tbody>
+      <thead><tr><th>Job</th><th>TX → receivers</th><th>MHz</th><th>SF / BW / CR / dBm</th><th>Ran for</th><th>State</th><th>Delivered, per receiver</th></tr></thead>
+      <tbody id="jobs"><tr><td colspan="7" class="muted">None yet.</td></tr></tbody>
     </table></div>
   </section>
 </main>
@@ -226,13 +260,17 @@ const $ = s => document.querySelector(s);
 const el = (tag, attrs = {}, text) => { const n = document.createElement(tag); for (const k in attrs) n.setAttribute(k, attrs[k]); if (text != null) n.textContent = text; return n; };
 const svgEl = (tag, attrs = {}) => { const n = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const k in attrs) n.setAttribute(k, attrs[k]); return n; };
 const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const short = n => n.replace(/^raspberrypi-/, "pi");
+const isFin = st => st === "done" || st === "failed";
+const RXC = ["--rx-1", "--rx-2", "--rx-3", "--rx-4"];      // receiver colour = its place in the job, never re-ranked
 const form = $("#job");
-let pis = [], poll = null, cur = null;
+let pis = [];
+const watched = new Map();                                   // job id -> panel model
 
 /* ── form ──────────────────────────────────────────────────────────── */
-function fillSelect(name, items, sel) {
-  const s = form.elements[name]; s.replaceChildren();
-  for (const [v, t] of items) { const o = el("option", {value: v}, t); if (String(v) === String(sel)) o.selected = true; s.append(o); }
+function fillSelect(sel, items, cur) {
+  const s = typeof sel === "string" ? form.elements[sel] : sel; s.replaceChildren();
+  for (const [v, t] of items) { const o = el("option", {value: v}, t); if (String(v) === String(cur)) o.selected = true; s.append(o); }
 }
 fillSelect("sf", [7,8,9,10,11,12].map(v => [v, "SF" + v]), 9);
 fillSelect("bw", [[62500,"62.5 kHz"],[125000,"125 kHz"],[250000,"250 kHz"],[500000,"500 kHz"]], 125000);
@@ -248,7 +286,7 @@ form.querySelectorAll('input[name="stop_by"]').forEach(r => r.addEventListener("
 
 async function loadPis(refresh) {
   $("#refresh").disabled = true;
-  try { pis = (await (await fetch("/api/pis" + (refresh ? "?refresh=1" : ""))).json()).pis; } catch (e) { pis = []; }
+  try { pis = (await (await fetch("api/pis" + (refresh ? "?refresh=1" : ""))).json()).pis; } catch (e) { pis = []; }
   $("#refresh").disabled = false;
   const body = $("#pis"); body.replaceChildren();
   for (const p of pis) {
@@ -264,35 +302,56 @@ async function loadPis(refresh) {
       btn.onclick = () => repairPi(p.name, btn);
       last.append(" ", btn);
     }
-    tr.append(el("td", {}, p.name), el("td", {}, p.ip), el("td", {class: st[1]}, st[0]), el("td", {}, (p.role || "—") + away), last);
+    const stTd = el("td", {class: st[1]}, st[0]);
+    if (p.busy && p.busy !== "repair") {                      // which job holds it: one click to watch it
+      const a = el("a", {href: "#"}, "in a job");
+      a.onclick = e => { e.preventDefault(); openJob(p.busy); };
+      stTd.replaceChildren(document.createTextNode("busy, "), a);
+    }
+    tr.append(el("td", {}, p.name), el("td", {}, p.ip), stTd, el("td", {}, (p.role || "—") + away), last);
     body.append(tr);
   }
   if (!pis.length) body.append(Object.assign(el("tr"), {innerHTML: '<td colspan="5" class="muted">No Pis found.</td>'}));
   fillRoles();
+  for (const m of watched.values()) if (m.view) renderJoin(m);
 }
 
 const usable = role => pis.filter(p => p.online && p.access === "ok" && !p.busy && (p.role === role || (p.can_swap && p.role)))
   .sort((a, b) => (b.role === role) - (a.role === role))
   .map(p => [p.name, p.role === role ? p.name : `${p.name} (swaps firmware)`]);
+const checkedRx = () => [...form.querySelectorAll('input[name="rx"]:checked')].map(b => b.value);
 
-/* A Pi cannot be both ends of a job, so the one picked on one side leaves the other list. */
+/* A Pi cannot be both ends of a job: the TX leaves the receiver list, ticked receivers leave the TX list. */
 function fillRoles() {
   const f = form.elements, tx = usable("tx"), rx = usable("rx");
-  const has = (list, v) => list.some(o => o[0] === v);
-  const t = has(tx, f.tx.value) ? f.tx.value : (tx[0] || [""])[0];
+  let picked = checkedRx();
+  const t = tx.some(o => o[0] === f.tx.value) && !picked.includes(f.tx.value) ? f.tx.value
+    : (tx.find(o => !picked.includes(o[0])) || [""])[0];
   const rxOpen = rx.filter(o => o[0] !== t);
-  const r = has(rxOpen, f.rx.value) ? f.rx.value : (rxOpen[0] || [""])[0];
-  const txOpen = tx.filter(o => o[0] !== r);
+  picked = picked.filter(n => rxOpen.some(o => o[0] === n));
+  if (!picked.length && rxOpen.length) picked = [rxOpen[0][0]];
+  const txOpen = tx.filter(o => !picked.includes(o[0]));
   fillSelect("tx", txOpen.length ? txOpen : [["", "no TX board ready"]], t);
-  fillSelect("rx", rxOpen.length ? rxOpen : [["", "no RX board ready"]], r);
+  const box = $("#rxlist"), legend = box.querySelector("legend"); box.replaceChildren(legend);
+  for (const [v, label] of rxOpen) {
+    const lab = el("label"), cb = el("input", {type: "checkbox", name: "rx", value: v});
+    cb.checked = picked.includes(v);
+    cb.addEventListener("change", () => { limitRx(); fillRoles(); });
+    lab.append(cb, document.createTextNode(label)); box.append(lab);
+  }
+  if (!rxOpen.length) box.append(el("span", {class: "muted"}, "no RX board ready"));
+  limitRx();
+}
+function limitRx() {                                          // at most 4: the rest grey out
+  const full = checkedRx().length >= 4;
+  form.querySelectorAll('input[name="rx"]').forEach(b => { b.disabled = full && !b.checked; });
 }
 form.elements.tx.addEventListener("change", fillRoles);
-form.elements.rx.addEventListener("change", fillRoles);
 
 async function repairPi(name, btn) {
   btn.disabled = true; btn.textContent = "Restoring…";
   try {
-    const r = await fetch(`/api/pis/${name}/repair`, {method: "POST"});
+    const r = await fetch(`api/pis/${name}/repair`, {method: "POST"});
     if (!r.ok) $("#formerr").textContent = (await r.json()).error;
   } catch (e) { $("#formerr").textContent = "The gateway did not answer."; }
   loadPis(true);
@@ -301,11 +360,12 @@ async function repairPi(name, btn) {
 /* ── custom firmware: one editable copy of the code per side ───────── */
 const cf = {tx: null, rx: null};    // {main, files, active, build, mcu}
 const cfSide = () => form.elements.cf_side.value;
-const cfPi = side => pis.find(p => p.name === form.elements[side].value);
+const cfPis = side => side === "tx" ? pis.filter(p => p.name === form.elements.tx.value) : pis.filter(p => checkedRx().includes(p.name));
+const cfPi = side => cfPis(side)[0];
 
 async function cfLoad(side, reset) {
   if (cf[side] && !reset) return;
-  const r = await fetch("/api/source?role=" + side), j = await r.json();
+  const r = await fetch("api/source?role=" + side), j = await r.json();
   if (!r.ok) { $("#cf-state").textContent = j.error; return; }
   cf[side] = {main: j.main, files: j.files, active: j.main, build: null, mcu: null};
 }
@@ -327,7 +387,7 @@ function cfStatus() {
 }
 function cfJob() {
   const on = ["tx", "rx"].filter(k => $("#cf-use-" + k).checked).map(k => k.toUpperCase());
-  $("#cf-job").textContent = on.length ? `This job will use custom ${on.join(" and ")} firmware.` : "";
+  $("#cf-job").textContent = on.length ? `This job will use custom ${on.join(" and ")} firmware${on.includes("RX") ? " (on every receiver it starts with)" : ""}.` : "";
 }
 function cfEdited() {
   const c = cf[cfSide()]; if (!c) return;
@@ -346,7 +406,7 @@ $("#cf-compile").onclick = async () => {
   btn.disabled = true; btn.textContent = "Compiling…"; log.hidden = true;
   $("#cf-state").textContent = `Compiling for ${pi.name} (${pi.mcu}). This can take a few minutes.`;
   try {
-    const r = await fetch("/api/compile", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({role: side, mcu: pi.mcu, files: c.files})});
+    const r = await fetch("api/compile", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({role: side, mcu: pi.mcu, files: c.files})});
     const j = await r.json();
     log.textContent = j.log || j.error || ""; log.hidden = !log.textContent;
     c.build = j.ok ? j.id : null; c.mcu = j.ok ? j.mcu : null;
@@ -361,7 +421,7 @@ async function airtime() {
   const f = form.elements;
   const q = new URLSearchParams({sf: f.sf.value, bw: f.bw.value, cr: f.cr.value, size: f.size.value});
   try {
-    const a = (await (await fetch("/api/airtime?" + q)).json()).airtime_ms;
+    const a = (await (await fetch("api/airtime?" + q)).json()).airtime_ms;
     const per = +f.period_ms.value || Math.max(Math.round(a * 1.5 + 50), 100);
     const tail = stopBy() === "seconds"
       ? `about ${Math.floor(f.duration_s.value * 1000 / per) + 1} packets`
@@ -376,83 +436,209 @@ form.addEventListener("submit", async ev => {
   $("#formerr").textContent = "";
   const body = Object.fromEntries(new FormData(form));
   delete body.cf_side;
+  body.rx = checkedRx();
+  if (!body.rx.length) { $("#formerr").textContent = "Tick at least one receiver."; return; }
   for (const side of ["tx", "rx"]) {
     if (!$("#cf-use-" + side).checked) continue;
-    const pi = cfPi(side), c = cf[side];
-    if (!pi || pi.mcu !== c.mcu) { $("#formerr").textContent = `${pi ? pi.name : "That Pi"} is a different board: compile the ${side.toUpperCase()} code again.`; return; }
+    const c = cf[side], wrong = cfPis(side).find(p => p.mcu !== c.mcu);
+    if (wrong) { $("#formerr").textContent = `${wrong.name} is a different board: compile the ${side.toUpperCase()} code again for it.`; return; }
     body["custom_" + side] = c.build;
   }
   $("#run").disabled = true;
   try {
-    const r = await fetch("/api/jobs", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    const r = await fetch("api/jobs", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
     const j = await r.json();
-    if (!r.ok) { $("#formerr").textContent = j.error; $("#run").disabled = false; return; }
-    watch(j.id);
-  } catch (e) { $("#formerr").textContent = "The gateway did not answer."; $("#run").disabled = false; }
+    if (!r.ok) $("#formerr").textContent = j.error;
+    else { openJob(j.id); loadPis(false); }
+  } catch (e) { $("#formerr").textContent = "The gateway did not answer."; }
+  $("#run").disabled = false;
 });
-$("#stop").onclick = async () => {
-  if (!cur) return;
-  $("#stop").disabled = true; $("#stop").textContent = "Stopping…";
-  await fetch(`/api/jobs/${cur.id}/stop`, {method: "POST"});
-};
+
+/* ── one panel per job ─────────────────────────────────────────────── */
+function openJob(id) {
+  if (watched.has(id)) { watched.get(id).root.scrollIntoView({behavior: "smooth", block: "start"}); return; }
+  const root = $("#tpl-job").content.firstElementChild.cloneNode(true);
+  const m = {id, logs: {}, len: {}, view: null, root, poll: null, joinKey: null, maps: {}, q: s => root.querySelector(s)};
+  watched.set(id, m);
+  $("#board").prepend(root); $("#board-empty").hidden = true;
+  m.q(".stop").onclick = async () => {
+    m.q(".stop").disabled = true; m.q(".stop").textContent = "Stopping…";
+    await fetch(`api/jobs/${id}/stop`, {method: "POST"});
+  };
+  m.q(".close").onclick = () => {
+    clearInterval(m.poll); watched.delete(id); root.remove();
+    $("#board-empty").hidden = watched.size > 0;
+  };
+  m.q(".join").onclick = () => joinRx(m);
+  m.q("details").addEventListener("toggle", () => m.view && renderLogs(m));
+  tick(m);
+  m.poll = setInterval(() => tick(m), 1000);
+}
+
+async function tick(m) {
+  if (m.busy) return;
+  m.busy = true;
+  try {
+    const since = Object.entries(m.len).map(([n, k]) => `${n}:${k}`).join(",");
+    const r = await fetch(`api/jobs/${m.id}` + (since ? `?since=${encodeURIComponent(since)}` : ""));
+    if (r.status === 404) { clearInterval(m.poll); m.q(".joberr").textContent = "The gateway no longer has this job (it was restarted)."; return; }
+    const v = await r.json();
+    for (const [n, evs] of Object.entries(v.logs)) (m.logs[n] = m.logs[n] || []).push(...evs);
+    m.len = v.log_len; m.view = v;
+    render(m);
+    if (isFin(v.state)) { clearInterval(m.poll); loadJobs(); loadPis(false); }
+  } catch (e) { /* one missed poll; the next one catches up */ }
+  finally { m.busy = false; }
+}
+
+async function joinRx(m) {
+  const name = m.q(".joinsel").value, msg = m.q(".joinmsg");
+  if (!name) return;
+  m.q(".join").disabled = true; msg.textContent = "";
+  try {
+    const r = await fetch(`api/jobs/${m.id}/receivers`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({rx: name})});
+    const j = await r.json();
+    msg.textContent = r.ok ? `${name} is joining. It counts only the packets sent after it starts listening.` : j.error;
+    msg.className = "hint joinmsg" + (r.ok ? "" : " bad");
+  } catch (e) { msg.textContent = "The gateway did not answer."; }
+  m.q(".join").disabled = false;
+  m.joinKey = null; loadPis(false);
+}
+
+function renderJoin(m) {
+  const v = m.view, bar = m.q(".joinbar");
+  bar.hidden = !v.can_join;
+  if (!v.can_join) return;
+  const opts = usable("rx").filter(o => !v.rx.includes(o[0]) && o[0] !== v.tx);
+  const key = opts.map(o => o[0]).join(",");
+  if (key === m.joinKey) return;                              // refill only when it changes: not under the user's pointer
+  m.joinKey = key;
+  fillSelect(m.q(".joinsel"), opts.length ? opts : [["", "no free RX board"]], m.q(".joinsel").value);
+  m.q(".join").disabled = !opts.length;
+}
 
 /* ── job model: logs arrive incrementally ─────────────────────────── */
-function newModel(id) { return {id, logs: {}, len: {}, view: null}; }
-function packets(m) {
-  const rx = m.view && m.logs[m.view.rx] || [];
-  return rx.filter(e => e.event === "packet" && e.cfg_match);
-}
 function txInfo(m) {
   const tx = m.view && m.logs[m.view.tx] || [];
   const started = tx.find(e => e.event === "started");
   const sentEv = tx.find(e => e.event === "sent");
   const prog = tx.filter(e => e.event === "progress").pop();
   return {started, sentEv, sent: sentEv ? sentEv.sent : prog ? prog.sent : 0,
-          t0: started ? started.t : null, seq0: started ? started.seq_first : null};
+          t0: started ? started.gt : null, seq0: started ? started.seq_first : null};
 }
 
-/* ── tiles ─────────────────────────────────────────────────────────── */
+/* What one receiver owes and has: the packets sent from the moment it was listening
+   (or an earlier one it did decode), up to the last packet sent. */
+function rxStats(m, name, i, ti) {
+  const info = m.view.receivers[name] || {};
+  const shared = (m.view.spec.shared_with || []).length > 0;
+  const pk = (m.logs[name] || []).filter(e => e.event === "packet" && e.cfg_match
+    && (!shared || e.pow_dbm == null || e.pow_dbm === m.view.spec.pow));
+  const inJob = ti.seq0 == null ? [] : pk.filter(e => e.seq >= ti.seq0 && (!ti.sentEv || e.seq < ti.sentEv.seq_end));
+  let from = info.seq_from;
+  if (from != null && inJob.length) from = Math.min(from, Math.min(...inJob.map(e => e.seq)));
+  const mine = from == null ? [] : inJob.filter(e => e.seq >= from);
+  const okP = mine.filter(e => e.crc_ok), okSet = new Set(okP.map(e => e.seq));
+  return {name, i, color: css(RXC[i % RXC.length]), info, from, mine, okP, okSet,
+          fail: mine.length - okP.length, maxSeq: inJob.length ? Math.max(...inJob.map(e => e.seq)) : null};
+}
+
+/* ── tiles + receivers table ───────────────────────────────────────── */
 function tile(k, v, s) {
   const d = el("div", {class: "tile"});
   d.append(el("div", {class: "k"}, k), el("div", {class: "v"}, v), el("div", {class: "s"}, s || ""));
   return d;
 }
 const mean = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
-function renderTiles(m) {
-  const v = m.view, s = v.spec, ti = txInfo(m), pk = packets(m);
-  const inRange = ti.seq0 == null ? pk : pk.filter(e => e.seq >= ti.seq0 && (!ti.sentEv || e.seq < ti.sentEv.seq_end));
-  const ok = new Set(inRange.filter(e => e.crc_ok).map(e => e.seq));
-  const okP = inRange.filter(e => e.crc_ok);
-  const fail = inRange.filter(e => !e.crc_ok).length;
-  const sent = Math.max(ti.sent, ok.size && ti.seq0 != null ? Math.max(...ok) - ti.seq0 + 1 : ok.size);
-  const now = v.state === "done" || v.state === "failed" ? (ti.sentEv ? ti.sentEv.t : Date.now() / 1000) : Date.now() / 1000;
-  const elapsed = ti.t0 ? Math.max(0, now - ti.t0) : 0;
-  const total = s.duration_s;
-  const rssi = mean(okP.map(e => e.rssi_dbm)), snr = mean(okP.map(e => e.snr_db));
-  const box = $("#tiles"); box.replaceChildren(
-    tile("Delivered", sent ? Math.round(ok.size / sent * 100) + "%" : "—", `${ok.size} of ${sent || "?"} packets`),
-    tile("CRC failures", String(fail), "decoded but corrupt"),
-    tile("RSSI, mean", rssi == null ? "—" : rssi.toFixed(1) + " dBm", okP.length ? `${Math.min(...okP.map(e => e.rssi_dbm))} to ${Math.max(...okP.map(e => e.rssi_dbm))}` : ""),
-    tile("SNR, mean", snr == null ? "—" : snr.toFixed(1) + " dB", okP.length ? `${Math.min(...okP.map(e => e.snr_db))} to ${Math.max(...okP.map(e => e.snr_db))}` : ""),
-    tile("Time", elapsed.toFixed(0) + " s", v.stop_requested && ti.sentEv ? "stopped early" : `of ${Math.round(total)} s planned`),
-  );
-  const fin = v.state === "done" || v.state === "failed";
-  $("#bar").style.width = (fin ? 100 : Math.min(100, elapsed / total * 100)) + "%";
-  return {sent, okSet: ok, inRange};
+const r1 = v => Math.round(v * 10) / 10;
+const range = (a, k) => a.length ? `${r1(Math.min(...a.map(e => e[k])))} to ${r1(Math.max(...a.map(e => e[k])))}` : "";
+function rxStateText(r) {
+  const st = r.info.state || "waiting";
+  if (st === "failed") return [`failed: ${r.info.error || "?"}`, "bad"];
+  if (r.info.joined && r.from != null) return [`${st}, joined at packet ${r.from - (r._seq0 || 0) + 1}`, ""];
+  return [r.info.joined ? `${st} (joining)` : st, st === "listening" ? "ok" : ""];
 }
 
-/* ── line charts (one measure per chart, shared time axis) ────────── */
+function render(m) {
+  const v = m.view, s = v.spec, fin = isFin(v.state), ti = txInfo(m);
+  m.q(".title").textContent = `${short(v.tx)} → ${v.rx.map(short).join(", ")} · ${s.freq_mhz} MHz · SF${s.sf} · ${s.bw / 1000} kHz · 4/${s.cr} · ${s.pow} dBm`;
+  m.q(".state").textContent = v.state;
+  m.q(".joberr").textContent = v.error || "";
+  const sw = s.shared_with || [], shp = m.q(".shared");
+  shp.hidden = !sw.length;
+  if (sw.length) {
+    const same = sw.filter(x => x.same_signature);
+    shp.textContent = `⚠ Shares the channel with ${sw.map(x => `job ${x.job} (TX ${short(x.tx)})`).join(", ")}. `
+      + (same.length
+        ? `Same SF, bandwidth and power as ${same.map(x => short(x.tx)).join(", ")}: a receiver cannot tell those packets apart except by sequence number, so delivery here may include the other job's packets. Use a different SF or power to separate them.`
+        : `Packets are told apart by SF/bandwidth and TX power; only this job's are counted.`);
+  }
+  m.q(".download").href = `api/jobs/${v.id}/download`;
+  m.q(".stop").hidden = fin; m.q(".close").hidden = !fin;
+
+  const rxs = v.rx.map((n, i) => rxStats(m, n, i, ti));
+  // packets sent so far: the TX's own count, or the furthest any receiver has heard
+  const heard = rxs.filter(r => r.maxSeq != null).map(r => r.maxSeq - ti.seq0 + 1);
+  const sent = Math.max(ti.sent, ...heard, 0);
+  const end = ti.seq0 == null ? null : ti.seq0 + sent;
+  const tEnd = fin ? (ti.sentEv ? ti.sentEv.gt : v.now) : v.now;
+  const elapsed = ti.t0 ? Math.max(0, tEnd - ti.t0) : 0;
+  m.q(".tiles").replaceChildren(
+    tile("Sent", String(sent), s.stop_by === "packets" ? `of ${s.count} planned` : `about ${s.count_expected} planned`),
+    tile("Time", elapsed.toFixed(0) + " s", v.stop_requested && ti.sentEv ? "stopped early" : `of ${Math.round(s.duration_s)} s planned`),
+    tile("Receivers", String(v.rx.length), v.rx.length > 1 ? "all hear the same broadcast" : ""),
+  );
+  m.q(".bar").style.width = (fin ? 100 : Math.min(100, elapsed / s.duration_s * 100)) + "%";
+
+  const tb = m.q(".rxtable tbody"); tb.replaceChildren();
+  for (const r of rxs) {
+    r._seq0 = ti.seq0;
+    r.owed = r.from == null || end == null ? 0 : Math.max(0, end - r.from);
+    const rssi = mean(r.okP.map(e => e.rssi_dbm)), snr = mean(r.okP.map(e => e.snr_db));
+    const [stText, stCls] = rxStateText(r);
+    const who = el("td"); who.append(el("span", {class: "rxsw", style: `background:${r.color}`}), document.createTextNode(r.name));
+    const td = (t, sub) => { const c = el("td", {class: "num"}, t); if (sub) c.append(el("div", {class: "hint"}, sub)); return c; };
+    const tr = el("tr");
+    tr.append(who, el("td", {class: stCls}, stText),
+      td(r.owed ? Math.round(r.okSet.size / r.owed * 100) + "%" : "—", `${r.okSet.size} of ${r.owed || "?"}`),
+      td(String(r.fail)),
+      td(rssi == null ? "—" : rssi.toFixed(1) + " dBm", range(r.okP, "rssi_dbm")),
+      td(snr == null ? "—" : snr.toFixed(1) + " dB", range(r.okP, "snr_db")));
+    tb.append(tr);
+  }
+
+  // charts: one series per receiver, on the gateway's clock from the first packet sent
+  const series = rxs.map(r => ({name: short(r.name), color: r.color, pts: r.mine.map(e => ({...e, x: ti.t0 ? e.gt - ti.t0 : 0}))}));
+  const lastX = Math.max(0, ...series.flatMap(sr => sr.pts.map(p => p.x)));
+  const xMax = fin ? Math.max(lastX, 1) : Math.max(s.duration_s, lastX);
+  lineChart(m.q(".c-rssi"), series, "rssi_dbm", "dBm", xMax);
+  lineChart(m.q(".c-snr"), series, "snr_db", "dB", xMax);
+  const key = m.q(".serieskey"); key.replaceChildren();
+  for (const sr of series) {
+    const sp = el("span"); sp.append(Object.assign(el("i"), {innerHTML: `<svg width="14" height="10"><line x1="0" y1="5" x2="14" y2="5" stroke="${sr.color}" stroke-width="2"/><circle cx="7" cy="5" r="3.5" fill="${sr.color}" stroke="var(--panel)" stroke-width="1.5"/></svg>`}), document.createTextNode(sr.name));
+    key.append(sp);
+  }
+  key.append(Object.assign(el("span"), {innerHTML: '<i><svg width="12" height="12"><circle cx="6" cy="6" r="4" fill="none" stroke="var(--serious)" stroke-width="2"/></svg></i>CRC failed (decoded but corrupt)'}));
+
+  renderMaps(m, rxs, ti, sent, fin);
+  renderJoin(m);
+  if (m.q("details").open) renderLogs(m);
+}
+
+/* ── line charts (one measure per chart, one line per receiver, shared time axis) ── */
 function niceTicks(lo, hi, n) {
   const span = hi - lo || 1, step0 = span / n, mag = Math.pow(10, Math.floor(Math.log10(step0)));
   const step = [1, 2, 2.5, 5, 10].map(f => f * mag).find(s => span / s <= n) || 10 * mag;
   const out = []; for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toFixed(6));
   return out;
 }
-function lineChart(id, pts, key, unit, xMax) {
-  const root = $(id), svg = root.querySelector("svg"), tip = root.querySelector(".tip");
-  const W = svg.clientWidth || 500, H = 200, L = 40, R = 10, T = 8, B = 24;
+function lineChart(root, series, key, unit, xMax) {
+  const svg = root.querySelector("svg"), tip = root.querySelector(".tip");
+  const multi = series.length > 1;
+  const W = svg.clientWidth || 500, H = 200, L = 40, R = multi ? 46 : 10, T = 8, B = 24;
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.replaceChildren();
-  const ys = pts.map(p => p[key]);
+  const all = series.flatMap(sr => sr.pts.map(p => ({...p, sr})));
+  const ys = all.map(p => p[key]);
   let lo = ys.length ? Math.min(...ys) : 0, hi = ys.length ? Math.max(...ys) : 1;
   const pad = Math.max((hi - lo) * 0.2, key === "snr_db" ? 1 : 2); lo -= pad; hi += pad;
   const xm = Math.max(xMax, 1);
@@ -465,50 +651,71 @@ function lineChart(id, pts, key, unit, xMax) {
     const tx = svgEl("text", {x: X(t), y: H - 6, "text-anchor": "middle"}); tx.textContent = t + " s"; svg.append(tx);
   }
   svg.append(svgEl("line", {x1: L, x2: W - R, y1: H - B, y2: H - B, stroke: css("--line"), "stroke-width": 1}));
-  const good = pts.filter(p => p.crc_ok);
-  if (good.length > 1) {
-    svg.append(svgEl("polyline", {points: good.map(p => `${X(p.x)},${Y(p[key])}`).join(" "), fill: "none",
-      stroke: css("--series-1"), "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round"}));
+  const dots = all.length <= 400, ends = [];
+  for (const sr of series) {
+    const good = sr.pts.filter(p => p.crc_ok);
+    if (good.length > 1) svg.append(svgEl("polyline", {points: good.map(p => `${X(p.x)},${Y(p[key])}`).join(" "), fill: "none",
+      stroke: sr.color, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round"}));
+    for (const p of sr.pts) {
+      if (p.crc_ok && !dots) continue;
+      svg.append(p.crc_ok
+        ? svgEl("circle", {cx: X(p.x), cy: Y(p[key]), r: 4, fill: sr.color, stroke: css("--panel"), "stroke-width": 2})
+        : svgEl("circle", {cx: X(p.x), cy: Y(p[key]), r: 4, fill: "none", stroke: css("--serious"), "stroke-width": 2}));
+    }
+    if (multi && good.length) ends.push({name: sr.name, y: Y(good[good.length - 1][key])});
   }
-  const dots = pts.length <= 400;
-  for (const p of pts) {
-    if (p.crc_ok && !dots) continue;
-    svg.append(p.crc_ok
-      ? svgEl("circle", {cx: X(p.x), cy: Y(p[key]), r: 4, fill: css("--series-1"), stroke: css("--panel"), "stroke-width": 2})
-      : svgEl("circle", {cx: X(p.x), cy: Y(p[key]), r: 4, fill: "none", stroke: css("--serious"), "stroke-width": 2}));
-  }
-  if (!pts.length) {
+  // direct labels at the right edge, nudged apart so two close lines never overprint
+  ends.sort((a, b) => a.y - b.y);
+  for (let i = 1; i < ends.length; i++) ends[i].y = Math.max(ends[i].y, ends[i - 1].y + 12);
+  for (const e of ends) { const tx = svgEl("text", {x: W - R + 6, y: e.y + 4}); tx.textContent = e.name; svg.append(tx); }
+  if (!all.length) {
     const tx = svgEl("text", {x: L + (W - L - R) / 2, y: H / 2, "text-anchor": "middle"}); tx.textContent = "waiting for the first packet…"; svg.append(tx);
   }
-  // hover: crosshair snaps to the nearest packet in time
+  // hover: snaps to the nearest packet on screen, whichever receiver it came from
   const hair = svgEl("line", {y1: T, y2: H - B, stroke: css("--faint"), "stroke-width": 1, visibility: "hidden"});
   const ring = svgEl("circle", {r: 6, fill: "none", stroke: css("--ink"), "stroke-width": 1.5, visibility: "hidden"});
   svg.append(hair, ring);
   svg.onpointermove = ev => {
-    if (!pts.length) return;
-    const r = svg.getBoundingClientRect(), x = (ev.clientX - r.left) * (W / r.width);
-    const xv = (x - L) / (W - L - R) * xm;
-    let best = pts[0]; for (const p of pts) if (Math.abs(p.x - xv) < Math.abs(best.x - xv)) best = p;
+    if (!all.length) return;
+    const r = svg.getBoundingClientRect(), sx = W / r.width;
+    const px = (ev.clientX - r.left) * sx, py = (ev.clientY - r.top) * sx;
+    let best = all[0], bd = Infinity;
+    for (const p of all) { const d = (X(p.x) - px) ** 2 + ((Y(p[key]) - py) ** 2) * 0.25; if (d < bd) { bd = d; best = p; } }
     hair.setAttribute("x1", X(best.x)); hair.setAttribute("x2", X(best.x)); hair.setAttribute("visibility", "visible");
     ring.setAttribute("cx", X(best.x)); ring.setAttribute("cy", Y(best[key])); ring.setAttribute("visibility", "visible");
-    tip.replaceChildren(el("b", {}, `${best[key]} ${unit}`), el("br"),
+    tip.replaceChildren(el("b", {}, `${best[key]} ${unit}`), document.createTextNode(` · ${best.sr.name}`), el("br"),
       document.createTextNode(`seq ${best.seq} · ${best.x.toFixed(1)} s · ${best.crc_ok ? "CRC ok" : "CRC failed"}`), el("br"),
       document.createTextNode(key === "rssi_dbm" ? `SNR ${best.snr_db} dB` : `RSSI ${best.rssi_dbm} dBm`));
     tip.style.display = "block";
-    const px = X(best.x) * (r.width / W);
-    tip.style.left = Math.min(px + 12, r.width - tip.offsetWidth) + "px";
+    const left = X(best.x) / sx;
+    tip.style.left = Math.max(0, Math.min(left + 12, r.width - tip.offsetWidth)) + "px";
     tip.style.top = (r.top - root.getBoundingClientRect().top + 4) + "px";
   };
   svg.onpointerleave = () => { hair.setAttribute("visibility", "hidden"); ring.setAttribute("visibility", "hidden"); tip.style.display = "none"; };
 }
 
-/* ── packet map (canvas: one cell per sequence number) ─────────────── */
-function renderMap(m, st) {
-  const ti = txInfo(m), root = $("#map"), cv = root.querySelector("canvas"), tip = root.querySelector(".tip");
-  const n = st.sent, fin = m.view.state === "done" || m.view.state === "failed";
-  const bySeq = new Map(); for (const e of st.inRange) { const o = bySeq.get(e.seq); if (!o || e.crc_ok) bySeq.set(e.seq, e); }
-  const lastSeen = st.inRange.length ? Math.max(...st.inRange.map(e => e.seq)) - (ti.seq0 || 0) : -1;
-  const status = i => { const e = bySeq.get((ti.seq0 || 0) + i);
+/* ── packet maps (canvas per receiver: one cell per sequence number) ─ */
+function renderMaps(m, rxs, ti, n, fin) {
+  const box = m.q(".maps"), tip = m.q(".map > .tip");
+  for (const name of Object.keys(m.maps)) if (!rxs.some(r => r.name === name)) { m.maps[name].remove(); delete m.maps[name]; }
+  for (const r of rxs) {
+    let row = m.maps[r.name];
+    if (!row) {
+      row = m.maps[r.name] = el("div", {class: "maprow"});
+      const h = el("h3"); h.append(el("span", {class: "rxsw"}), document.createTextNode(r.name));
+      row.append(h, el("canvas")); box.append(row);
+    }
+    row.querySelector(".rxsw").style.background = r.color;
+    drawMap(row.querySelector("canvas"), tip, m.q(".map"), r, ti, n, fin);
+  }
+}
+function drawMap(cv, tip, mapRoot, r, ti, n, fin) {
+  const seq0 = ti.seq0 || 0;
+  const bySeq = new Map(); for (const e of r.mine) { const o = bySeq.get(e.seq); if (!o || e.crc_ok) bySeq.set(e.seq, e); }
+  const lastSeen = r.mine.length ? Math.max(...r.mine.map(e => e.seq)) - seq0 : -1;
+  const from = r.from == null ? Infinity : r.from - seq0;
+  const status = i => { if (i < from) return "before";
+    const e = bySeq.get(seq0 + i);
     if (e) return e.crc_ok ? "good" : "serious";
     return fin || i < lastSeen ? "critical" : "pending"; };
   const W = cv.clientWidth || 800, cell = n > 1500 ? 7 : n > 600 ? 10 : 14, gap = 2, per = Math.max(1, Math.floor((W + gap) / (cell + gap)));
@@ -519,31 +726,33 @@ function renderMap(m, st) {
   const col = {good: css("--good"), serious: css("--serious"), critical: css("--critical"), pending: css("--pending")};
   for (let i = 0; i < n; i++) {
     const x = (i % per) * (cell + gap), y = Math.floor(i / per) * (cell + gap), s = status(i);
-    g.fillStyle = col[s]; g.beginPath();
-    g.roundRect ? g.roundRect(x, y, cell, cell, 2) : g.rect(x, y, cell, cell); g.fill();
+    g.beginPath(); g.roundRect ? g.roundRect(x + .5, y + .5, cell - 1, cell - 1, 2) : g.rect(x + .5, y + .5, cell - 1, cell - 1);
+    if (s === "before") { g.setLineDash([2, 2]); g.strokeStyle = css("--faint"); g.lineWidth = 1; g.stroke(); g.setLineDash([]); continue; }
+    g.fillStyle = col[s]; g.fill();
     if (cell >= 14 && s !== "pending") {           // icon inside the cell, so state is never color alone
       g.fillStyle = "#fff"; g.font = "bold 9px system-ui"; g.textAlign = "center"; g.textBaseline = "middle";
       g.fillText(s === "good" ? "✓" : s === "serious" ? "!" : "✕", x + cell / 2, y + cell / 2 + 0.5);
     }
   }
   cv.onpointermove = ev => {
-    const r = cv.getBoundingClientRect(), cx = ev.clientX - r.left, cy = ev.clientY - r.top;
+    const rc = cv.getBoundingClientRect(), cx = ev.clientX - rc.left, cy = ev.clientY - rc.top;
     const i = Math.floor(cy / (cell + gap)) * per + Math.floor(cx / (cell + gap));
     if (i < 0 || i >= n || cx > per * (cell + gap)) { tip.style.display = "none"; return; }
-    const e = bySeq.get((ti.seq0 || 0) + i), s = status(i);
-    const label = {good: "received", serious: "CRC failed", critical: "lost", pending: "sent, not yet seen"}[s];
-    tip.replaceChildren(el("b", {}, `packet ${i + 1}`), document.createTextNode(` · ${label}`));
+    const e = bySeq.get(seq0 + i), s = status(i);
+    const label = {good: "received", serious: "CRC failed", critical: "lost", pending: "sent, not yet seen", before: "sent before this receiver joined"}[s];
+    tip.replaceChildren(el("b", {}, `packet ${i + 1}`), document.createTextNode(` · ${r.name} · ${label}`));
     if (e) { tip.append(el("br"), document.createTextNode(`RSSI ${e.rssi_dbm} dBm · SNR ${e.snr_db} dB`)); }
     tip.style.display = "block";
-    tip.style.left = Math.min(cx + 12, r.width - tip.offsetWidth) + "px";
-    tip.style.top = (cv.offsetTop + cy + 14) + "px";
+    const mr = mapRoot.getBoundingClientRect();
+    tip.style.left = Math.min(cx + 12, mr.width - tip.offsetWidth) + "px";
+    tip.style.top = (rc.top - mr.top + cy + 14) + "px";
   };
   cv.onpointerleave = () => { tip.style.display = "none"; };
 }
 
 /* ── raw logs ─────────────────────────────────────────────────────── */
 function fmtEvent(e) {
-  const t = new Date(e.t * 1000).toLocaleTimeString();
+  const t = new Date((e.gt || e.t) * 1000).toLocaleTimeString();
   switch (e.event) {
     case "packet": return `${t}  seq ${e.seq}  ${e.crc_ok ? "CRC ok " : "CRC FAIL"}  RSSI ${e.rssi_dbm} dBm  SNR ${e.snr_db} dB  FEI ${e.fei_hz} Hz${e.cfg_match ? "" : "  (other config)"}`;
     case "progress": return `${t}  sent ${e.sent}  airtime ${(e.airtime_us / 1000).toFixed(1)} ms`;
@@ -559,73 +768,56 @@ function fmtEvent(e) {
   }
 }
 function renderLogs(m) {
-  const box = $("#logs"); box.replaceChildren();
-  for (const [n, r] of [[m.view.tx, "TX"], [m.view.rx, "RX"]]) {
+  const box = m.q(".logs"); box.replaceChildren();
+  for (const [n, r] of [[m.view.tx, "TX"], ...m.view.rx.map(x => [x, m.view.receivers[x] && m.view.receivers[x].joined ? "RX, joined" : "RX"])]) {
     const d = el("div"); d.append(el("b", {}, n), document.createTextNode(" "), el("span", {class: "muted"}, r));
     d.append(el("pre", {}, (m.logs[n] || []).map(fmtEvent).join("\n"))); box.append(d);
   }
 }
+window.addEventListener("resize", () => { for (const m of watched.values()) if (m.view) render(m); });
 
-/* ── render + poll ────────────────────────────────────────────────── */
-function render(m) {
-  const v = m.view, s = v.spec;
-  $("#result").hidden = false;
-  $("#jobtitle").textContent = `${v.tx} → ${v.rx} · SF${s.sf} · ${s.bw / 1000} kHz · 4/${s.cr} · ${s.pow} dBm · ${s.freq_mhz} MHz`;
-  $("#jobstate").textContent = v.state;
-  $("#joberr").textContent = v.error || "";
-  $("#download").href = `/api/jobs/${v.id}/download`;
-  const st = renderTiles(m), ti = txInfo(m);
-  const pts = st.inRange.map(e => ({...e, x: ti.t0 ? e.t - ti.t0 : 0}));
-  // While running, the axis spans the PLANNED time so the trace grows across it. Once
-  // finished it fits what was actually sent -- a run stopped at 6 s of a planned 60 s
-  // would otherwise be squeezed into the left tenth of the chart.
-  const fin = v.state === "done" || v.state === "failed";
-  const lastX = pts.length ? pts[pts.length - 1].x : 0;
-  const xMax = fin ? Math.max(lastX, 1) : Math.max(s.duration_s, lastX);
-  lineChart("#c-rssi", pts, "rssi_dbm", "dBm", xMax);
-  lineChart("#c-snr", pts, "snr_db", "dB", xMax);
-  renderMap(m, st);
-  if ($("#result details").open) renderLogs(m);
-  const live = !(v.state === "done" || v.state === "failed");
-  $("#stop").hidden = !live; $("#run").disabled = live;
-  if (!live) { $("#stop").disabled = false; $("#stop").textContent = "Stop"; }
-}
-$("#result details").addEventListener("toggle", () => cur && cur.view && renderLogs(cur));
-window.addEventListener("resize", () => cur && cur.view && render(cur));
-
-async function watch(id) {
-  clearInterval(poll);
-  const m = cur = newModel(id);
-  const tick = async () => {
-    const since = Object.entries(m.len).map(([n, k]) => `${n}:${k}`).join(",");
-    const v = await (await fetch(`/api/jobs/${id}` + (since ? `?since=${encodeURIComponent(since)}` : ""))).json();
-    for (const [n, evs] of Object.entries(v.logs)) (m.logs[n] = m.logs[n] || []).push(...evs);
-    m.len = v.log_len; m.view = v;
-    if (cur === m) render(m);
-    if (v.state === "done" || v.state === "failed") { clearInterval(poll); loadJobs(); loadPis(false); }
-  };
-  await tick();
-  poll = setInterval(tick, 1000);
-}
-
+/* ── recent jobs; any running job opens a panel by itself ─────────── */
 async function loadJobs() {
-  const js = (await (await fetch("/api/jobs")).json()).jobs;
+  let js;
+  try { js = (await (await fetch("api/jobs")).json()).jobs; } catch (e) { return; }
+  for (const j of js) if (!isFin(j.state) && !watched.has(j.id)) openJob(j.id);
   const body = $("#jobs"); body.replaceChildren();
   for (const j of js) {
     const tr = el("tr"), a = el("a", {href: "#"}, j.id);
-    a.onclick = e => { e.preventDefault(); watch(j.id); };
-    const m = j.summary;
+    a.onclick = e => { e.preventDefault(); openJob(j.id); };
     const td = el("td"); td.append(a);
-    tr.append(td, el("td", {}, `${j.tx} → ${j.rx}`), el("td", {}, `SF${j.spec.sf} / ${j.spec.bw / 1000}k / 4/${j.spec.cr} / ${j.spec.pow}`),
+    const recv = j.summary && j.summary.receivers || {};
+    const deliv = Object.entries(recv).map(([n, r]) => `${short(n)} ${r.pdr == null ? "—" : Math.round(r.pdr * 100) + "%"}`).join(" · ");
+    tr.append(td, el("td", {}, `${short(j.tx)} → ${(j.rx || []).map(short).join(", ")}`), el("td", {}, String(j.spec.freq_mhz)),
+      el("td", {}, `SF${j.spec.sf} / ${j.spec.bw / 1000}k / 4/${j.spec.cr} / ${j.spec.pow}`),
       el("td", {}, (j.spec.stop_by === "seconds" ? j.spec.duration_s + " s" : j.spec.count + " pkts") + (j.stop_requested ? " (stopped)" : "")),
-      el("td", {}, j.state), el("td", {}, m && m.sent ? `${m.received_crc_ok}/${m.sent} (${Math.round(m.pdr * 100)}%)` : "—"));
+      el("td", {}, j.state), el("td", {}, deliv || "—"));
     body.append(tr);
   }
-  if (!js.length) body.append(Object.assign(el("tr"), {innerHTML: '<td colspan="6" class="muted">None yet.</td>'}));
+  if (!js.length) body.append(Object.assign(el("tr"), {innerHTML: '<td colspan="7" class="muted">None yet.</td>'}));
+}
+
+/* ── a group gateway (/g/<id>/ behind the broker): its Pis, and leaving ── */
+const GROUP = (location.pathname.match(/^\/g\/([\w-]+)\//) || [])[1];
+if (GROUP) {
+  $("#grpbar").hidden = false;
+  fetch(`/api/groups/${GROUP}`).then(r => r.json()).then(g => {
+    if (!g.pis) return;
+    $("#grp").textContent = g.pis.map(short).join(" · "); $("#grp").hidden = false;
+    document.title = "LoRa Gateway · " + g.pis.map(short).join(", ");
+  }).catch(() => {});
+  $("#grprel").onclick = async () => {
+    $("#grprel").disabled = true; $("#grperr").textContent = "";
+    const r = await fetch(`/api/groups/${GROUP}/release`, {method: "POST"});
+    if (r.ok) { location.href = "/"; return; }
+    $("#grperr").textContent = (await r.json()).error; $("#grprel").disabled = false;
+  };
 }
 
 $("#refresh").onclick = () => loadPis(true);
 syncStopBy(); loadPis(false); loadJobs(); cfLoad("tx").then(cfShow);
+setInterval(loadJobs, 3000);
+setInterval(() => loadPis(false), 15000);   // the gateway answers from its cache; it asks the boards once a minute
 </script>
 </body>
 </html>

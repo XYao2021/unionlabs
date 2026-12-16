@@ -1,9 +1,9 @@
-# LoRa gateway — point-to-point jobs on the Pis, through a web page
+# LoRa gateway — LoRa jobs on the Pis, through a web page
 
 The Pis cannot join the UnionLabs platform, so they cannot be reserved or logged into
 from it. This gateway runs on one lab machine inside the tailnet and holds the **only**
-credential for the Pis (its SSH key). Users get **jobs, not shells**: pick a TX Pi, an RX
-Pi and the radio settings, and the gateway runs the test and returns both logs. No
+credential for the Pis (its SSH key). Users get **jobs, not shells**: pick a TX Pi, one or
+more RX Pis and the radio settings, and the gateway runs the test and returns every log. No
 password or key ever reaches a user.
 
 ```
@@ -72,19 +72,50 @@ state — then reads
 `STATUS` again and reports any field that differs (`boards_restored` in the summary). It
 also refuses a serial port another process already has open.
 
+## Several jobs, several receivers
+
+- **Jobs run side by side** when they use different Pis and **different channels**. A Pi
+  belongs to one job at a time. Two jobs whose channels overlap (centre ± BW/2) are
+  refused, and the error suggests the nearest free frequency: their transmitters would
+  collide, and since every TX board numbers its packets from its own counter, a receiver
+  could not tell one job's packets from the other's.
+- **Sharing a channel on purpose**: `"share_channel": true` (the page's *Share the channel*
+  box) lets a job start on a channel a running job already uses, for interference tests.
+  Both jobs record it (`spec.shared_with`). A packet carries no transmitter id, so while a
+  channel is shared a receiver counts only packets with its job's SF/BW **and TX power**.
+  Two sharing jobs with the same SF, BW and power can only be told apart by sequence
+  number, which can overlap; `same_signature: true` and the panel say so.
+- **A job is one broadcast**: one TX, up to 4 receivers, all on the same channel. Each
+  receiver gets its own delivery rate, RSSI/SNR line and packet map.
+- **Joining a running job**: `POST /api/jobs/<id>/receivers {"rx": "raspberrypi-05"}`, or
+  **Add a receiver** on the job's panel. The Pi is loaded with RX firmware if needed, then
+  listens. It is scored only on packets sent **after it started listening**: the TX's
+  sequence number at that moment, on the gateway's clock (every event carries `gt`, the
+  gateway time it arrived, so the Pis' clocks never have to agree). If it decodes an
+  earlier packet, it is scored from that one instead. The map shows the packets before
+  that as dashed cells.
+- A joining receiver that fails does not fail the job. Its row shows the error.
+- Custom RX firmware goes on every receiver the job **starts** with; a receiver that joins
+  later runs the standard RX build.
+- **The page** opens a panel for every running job by itself, other people's too, and a
+  finished job's panel stays until closed. Click a job in **Recent jobs**, or "in a job" in
+  the Pi table, to open its panel.
+
 ## A job
 
 1. Validate: SF 7–12, BW 62.5/125/250/500 kHz, CR 4/5–4/8, 2–17 dBm, 902–928 MHz,
    6–255 bytes; the interval must exceed one packet's airtime + 20 ms (blank = auto,
-   1.5 × airtime + 50 ms); both Pis enabled, online, right firmware, not busy.
+   1.5 × airtime + 50 ms); every Pi enabled, online, right firmware, not busy; the
+   channel free of other running jobs.
    **Stop after** either a **duration** (1–600 s) or a **packet count** (1–5000, at most
    600 s of sending).
-2. RX agent starts and reports `ready`; only then the TX agent starts.
+2. Each RX agent starts and reports `ready`; only when all have does the TX agent start.
 3. TX sends until the duration or count is reached — or until **Stop** is pressed —
-   then reports the exact number sent from the firmware's sequence counter. The RX keeps
-   listening 2 s longer so the last packet in flight is counted, then is stopped.
-4. Summary: delivered = unique CRC-ok sequence numbers from this job ÷ sent; CRC failures;
-   RSSI / SNR / frequency error (min, mean, max); measured airtime; boards restored.
+   then reports the exact number sent from the firmware's sequence counter. The receivers keep
+   listening 2 s longer so the last packet in flight is counted, then are stopped.
+4. Summary, per receiver (`summary.receivers.<pi>`): delivered = unique CRC-ok sequence
+   numbers it owed ÷ packets it owed (`owed`, from `seq_from`); CRC failures; RSSI / SNR /
+   frequency error (min, mean, max). Plus packets sent, measured airtime, boards restored.
 
 **The stop channel.** The agent is sent as a command argument (base64), not on stdin, so
 stdin stays open as a control line: `stop` ends the job early, and EOF — the gateway or
@@ -120,16 +151,19 @@ A user can edit the TX or RX Arduino code on the page, compile it, and run it fo
 While a job runs the page polls once a second and fetches only the new log lines
 (`?since=<pi>:<n>,…`), so a 10-minute run stays light.
 
-- **Tiles:** delivered %, CRC failures, mean RSSI and SNR (with range), time elapsed.
+- **Tiles:** packets sent, time elapsed, receivers; then one row per receiver with
+  delivered %, CRC failures, mean RSSI and SNR (with range).
 - **RSSI** and **SNR** per packet over time — two charts on one shared time axis, never one
-  chart with two scales. Hover snaps a crosshair to the nearest packet. CRC-failed
+  chart with two scales; one line per receiver, each in a fixed colour by its place in the
+  job, with a legend and a name at the line's end. Hover snaps a crosshair to the nearest packet. CRC-failed
   packets are hollow rings. While running the axis spans the planned time; once finished
   it fits what was actually sent.
-- **Packet map:** one cell per sequence number — received ✓, CRC failed !, lost ✕, sent but
+- **Packet map**, one per receiver: one cell per sequence number — received ✓, CRC failed !, lost ✕, sent but
   not yet seen — with an icon in each cell so state is never color alone.
 - Raw logs per Pi, and a JSON download of the whole job.
 
-API: `GET /api/pis[?refresh=1]`, `POST /api/jobs`, `GET /api/jobs`,
+API: `GET /api/pis[?refresh=1]`, `POST /api/jobs` (`rx` is a list), `GET /api/jobs`,
+`POST /api/jobs/<id>/receivers`,
 `GET /api/jobs/<id>[?since=<pi>:<n>,…]`, `POST /api/jobs/<id>/stop`,
 `GET /api/jobs/<id>/download`, `GET /api/airtime?sf=&bw=&cr=&size=`, `GET /api/source?role=`,
 `POST /api/compile`, `POST /api/pis/<name>/repair`.
@@ -139,3 +173,30 @@ API: `GET /api/pis[?refresh=1]`, `POST /api/jobs`, `GET /api/jobs`,
 `visible_pis()` in `gateway.py` decides which Pis a user sees and may use. Today it
 returns all of them. When the AWS reservation record names the Pis a user booked, that one
 function filters to them — nothing else in the gateway changes.
+
+## One gateway per group of Pis (broker.py)
+
+Since 2026-12-16 the lab machine runs `broker.py` on port 8080 instead of `gateway.py`.
+
+1. A session opens `http://thinkpad-laptop:8080/` and ticks the Pis it wants (at least two).
+2. The broker starts a separate `gateway.py` for that group on `127.0.0.1:8100+`, with
+   `--pis <group> --hide-others`, and sends the session to `/g/<id>/`, which it proxies.
+3. A group belongs to the session that made it (its tailnet address). A Pi is in at most
+   one group. Other sessions see it as `in use by another session` and get a 404 on `/g/<id>/`.
+4. It ends on **Release** (refused while a job runs) or after `--idle-min` (30) minutes with
+   no request and no job. Group gateways outlive a broker restart and are re-adopted.
+5. The air is shared: each group's gateway asks the broker (`127.0.0.1:8099/internal/live`)
+   for other groups' running channels and refuses to overlap them unless the job shares the
+   channel on purpose.
+
+```bash
+cd ~/lora-gateway/app && setsid nohup python3 broker.py --port 8080 \
+  --pis raspberrypi-02,raspberrypi-03,raspberrypi-04,raspberrypi-05 \
+  --ssh-key ~/.ssh/lora_gateway_ed25519 --firmware ~/lora-gateway/firmware \
+  >> ../broker.log 2>&1 < /dev/null &
+```
+Group logs: `~/lora-gateway/results/groups/<id>.log`; the groups: `.../groups/groups.json`.
+
+The terminal client is `lora_cli.py`, installed as `lora` in the LoRa image
+(`lora pis | claim | run | jobs | show | save | stop | release | open`).
+`GET /api/jobs/<id>?brief=1` returns a job's summary and live counts without its logs.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""gateway.py — the LoRa gateway: a web page that runs point-to-point jobs on the Pis.
+"""gateway.py — the LoRa gateway: a web page that runs LoRa jobs on the Pis.
 
     python3 gateway.py                       # serve on this machine's Tailscale IP :8080
     python3 gateway.py --host 127.0.0.1      # local only, for development
@@ -8,15 +8,19 @@
 WHY IT EXISTS. The Pis cannot join the UnionLabs platform, so they cannot be reserved or
 logged into from it. Instead this one service, on a lab machine inside the tailnet, holds
 the ONLY credential for the Pis (its SSH key) and offers jobs, not shells: a user picks a
-TX Pi, an RX Pi and the radio settings; the gateway runs it and returns both logs. No
-password or key ever reaches the user.
+TX Pi, one or more RX Pis and the radio settings; the gateway runs it and returns every
+log. No password or key ever reaches the user.
 
 WHAT A JOB DOES
-    1. both Pis are checked: visible to this user, online, right firmware, not busy
-    2. pi_agent.py is shipped over SSH to the RX Pi, which starts listening
-    3. once it reports ready, the same agent goes to the TX Pi, which sends `count` packets
-    4. both logs stream back, labelled by Pi name; a summary is computed and saved
-    5. each agent restores its board's own settings (the boards belong to LoRa_Sensing)
+    1. every Pi is checked: visible to this user, online, right firmware, not busy, and
+       the channel is not in use by another running job
+    2. pi_agent.py is shipped over SSH to each RX Pi, which starts listening
+    3. once all report ready, the same agent goes to the TX Pi, which sends `count` packets
+    4. more receivers may join while it runs (POST /api/jobs/<id>/receivers)
+    5. every log streams back, labelled by Pi name; a summary per receiver is saved
+    6. each agent restores its board's own settings (the boards belong to LoRa_Sensing)
+
+Jobs on different Pis and different channels run at the same time.
 
 Standard library only, so the host needs python3 and `tailscale` and nothing else.
 """
@@ -69,14 +73,43 @@ NEEDS_REPAIR = "needs repair"
 
 
 # ───────────────────────────────────────────── reservations (pluggable) ──
+HIDE_OTHERS = False         # --hide-others: a group's gateway lists only its own Pis
+
+
 def visible_pis(request_ctx, pis):
     """Which Pis this user may see and use.
 
-    TODAY: all of them. LATER: read the user's reservation from the AWS reservation
-    record and keep only the Pis it names -- the same reservation-reading logic being
-    built for the USRP devices. Everything else in the gateway goes through this one
-    function, so that change is made here and nowhere else."""
+    A GROUP GATEWAY (started by broker.py with --pis <group> --hide-others) shows only
+    the Pis of its group: the broker has already given them to one session. Run alone,
+    the gateway lists every Pi and marks the ones outside --pis unavailable.
+    LATER the broker can take the group from the platform's reservation record."""
+    if HIDE_OTHERS:
+        return [p for p in pis if p.get("access") != UNAVAILABLE]
     return pis
+
+
+def short(name):
+    return re.sub(r"^raspberrypi-", "pi", name)
+
+
+def full_name(name):
+    """pi02, 02, 2 or raspberrypi-02 -> raspberrypi-02"""
+    m = re.match(r"^(?:raspberrypi-|pi)?0*(\d+)$", str(name).strip())
+    return f"raspberrypi-{int(m.group(1)):02d}" if m else str(name).strip()
+
+
+def foreign_live(peers_url):
+    """Channels in use by OTHER groups' running jobs, from the broker. The air is shared
+    even when the Pis are not, so a group must not transmit on another group's channel
+    by accident. [] when run alone or when the broker does not answer."""
+    if not peers_url:
+        return []
+    try:
+        from urllib.request import urlopen
+        with urlopen(peers_url, timeout=5) as r:
+            return json.load(r).get("live", [])
+    except Exception:                                         # noqa: BLE001
+        return []
 
 
 # ─────────────────────────────────────────────────────────── airtime ──
@@ -273,17 +306,58 @@ class Fleet:
 
 
 # ──────────────────────────────────────────────────────────── jobs ──
+# ONE TX, ONE OR MORE RX. A LoRa transmission is a broadcast: every receiver tuned to the
+# channel hears it, so a job is one transmitter and the receivers listening to it. More
+# receivers can JOIN a running job (POST /api/jobs/<id>/receivers); each is scored only on
+# the packets sent after it started listening.
+#
+# SEVERAL JOBS AT ONCE, on disjoint Pis. A Pi belongs to one job at a time (Fleet.claim).
+# Two jobs on overlapping channels are refused UNLESS the new one asks for it
+# (share_channel): an interference or coexistence test wants exactly that. The firmware
+# puts no transmitter id in a packet -- only its sequence number, its SF/BW byte and the
+# TX power -- so while a channel is shared each receiver counts only packets carrying its
+# own job's SF/BW AND power. Two sharing jobs with the same SF, BW and power cannot be
+# told apart except by sequence number, which can overlap; the job says so.
+MAX_RX = 4                  # receivers per job (and the series the page can tell apart)
+FINAL = ("done", "failed")
+
+
 class Job:
-    def __init__(self, spec, tx, rx):
+    def __init__(self, spec, tx, rxs):
         self.id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
-        self.spec, self.tx, self.rx = spec, tx, rx
+        self.spec, self.tx = spec, tx
         self.state = "queued"
         self.error = None
-        self.logs = {tx["name"]: [], rx["name"]: []}
+        self.lock = threading.Lock()
+        self.pis = {tx["name"]: tx}         # name -> pi record, every Pi in the job
+        self.logs = {tx["name"]: []}
+        self.receivers = {}                 # rx name -> {state, joined, ready_gt, error}
+        self.ready = {}                     # rx name -> Event, set on ready or error
+        for r in rxs:
+            self.add_receiver(r, joined=False)
         self.summary = None
         self.created = time.time()
         self.procs = {}                     # pi name -> its ssh process (stdin = stop channel)
+        self.saved = {}                     # pi name -> its STATUS before a firmware swap
+        self.helpers = []                   # threads of receivers that joined late
+        self.closing = False                # set once: no receiver may start after it
         self.stop_requested = False
+
+    def add_receiver(self, pi, joined):
+        """Caller holds self.lock, or is the constructor."""
+        n = pi["name"]
+        self.pis[n] = pi
+        self.logs[n] = []
+        self.receivers[n] = {"state": "waiting", "joined": joined, "ready_gt": None,
+                             "error": None}
+        self.ready[n] = threading.Event()
+
+    @property
+    def rx_names(self):
+        return list(self.receivers)
+
+    def live(self):
+        return self.state not in FINAL
 
     def tell(self, name, line):
         p = self.procs.get(name)
@@ -295,22 +369,112 @@ class Job:
                 pass
 
     def stop(self):
-        """The Stop button: the TX stops sending; the RX is stopped by run_job after its
-        tail, so the last packets in flight are still counted."""
+        """The Stop button: the TX stops sending; the receivers are stopped by run_job
+        after their tail, so the last packets in flight are still counted."""
         self.stop_requested = True
         self.tell(self.tx["name"], "stop")
 
+    def tx_event(self, kind):
+        return next((e for e in self.logs[self.tx["name"]] if e.get("event") == kind), None)
+
     def view(self, full=True, since=None):
+        with self.lock:
+            rec = {n: dict(i, seq_from=seq_from(self, n)) for n, i in self.receivers.items()}
+            logs = list(self.logs.items())
         v = {"id": self.id, "state": self.state, "error": self.error, "spec": self.spec,
-             "tx": self.tx["name"], "rx": self.rx["name"], "summary": self.summary,
-             "created": self.created, "stop_requested": self.stop_requested}
+             "tx": self.tx["name"], "rx": list(rec), "receivers": rec,
+             "summary": self.summary, "created": self.created,
+             "stop_requested": self.stop_requested, "now": round(time.time(), 3),
+             "can_join": self.live() and not self.closing and len(rec) < MAX_RX}
         if full:
             # `since` = how many events of each log the caller already has, so a page
             # polling a long run fetches only what is new
             since = since or {}
-            v["logs"] = {n: evs[since.get(n, 0):] for n, evs in self.logs.items()}
-            v["log_len"] = {n: len(evs) for n, evs in self.logs.items()}
+            v["logs"] = {n: evs[since.get(n, 0):] for n, evs in logs}
+            v["log_len"] = {n: len(evs) for n, evs in logs}
         return v
+
+    def brief(self):
+        """The numbers the page's tiles show, without the logs: what a terminal polls.
+        While running: packets sent so far and, per receiver, unique CRC-ok packets of
+        this job so far. The exact final figures are in `summary` once it is done."""
+        v = self.view(full=False)
+        tx = self.logs[self.tx["name"]]
+        prog = [e for e in tx if e.get("event") in ("progress", "sent")]
+        started = self.tx_event("started")
+        live = {"sent": prog[-1]["sent"] if prog else 0, "receivers": {}}
+        for n in self.rx_names:
+            pk = [e for e in self.logs[n] if e.get("event") == "packet" and own_packet(self, e)
+                  and (started is None or e["seq"] >= started["seq_first"])]
+            live["receivers"][n] = {"crc_ok": len({e["seq"] for e in pk if e.get("crc_ok")}),
+                                    "crc_fail": sum(1 for e in pk if not e.get("crc_ok"))}
+        v["live"] = live
+        return v
+
+
+def seq_from(job, name):
+    """The first sequence number this receiver is accountable for.
+
+    A receiver there from the start owes every packet. One that JOINED owes only those
+    sent after it began listening: the TX's seq counter at that moment, worked out from
+    the gateway's own clock (`gt`, stamped as each line arrives, so the two Pis' clocks
+    never have to agree). A packet still on air at that moment is not owed. The page
+    lowers this further if the receiver did decode an earlier packet."""
+    started = job.tx_event("started")
+    if not started:
+        return None
+    first = started["seq_first"]
+    info = job.receivers[name]
+    if not info["joined"]:
+        return first
+    if info["ready_gt"] is None:
+        return None
+    s = job.spec
+    late = info["ready_gt"] - started["gt"] - s["airtime_ms"] / 1000
+    return first + max(0, math.ceil(late / (s["period_ms"] / 1000)))
+
+
+def channel_of(spec):
+    half = spec["bw"] / 2e6
+    return spec["freq_mhz"] - half, spec["freq_mhz"] + half
+
+
+def clashes(spec, jobs):
+    """Live jobs whose channel overlaps this one's (centre +- bw/2)."""
+    lo, hi = channel_of(spec)
+    out = []
+    for j in jobs:
+        jlo, jhi = channel_of(j.spec)
+        if lo < jhi and jlo < hi:
+            out.append(j)
+    return out
+
+
+def free_freq(spec, jobs):
+    """The nearest centre frequency, 0.1 MHz steps, that overlaps no live job."""
+    f_lo, f_hi = LIMITS["freq_mhz"]
+    want = spec["freq_mhz"]
+    for k in range(int((f_hi - f_lo) * 10) + 1):
+        for f in (want + k / 10, want - k / 10):
+            f = round(f, 1)
+            if f_lo <= f <= f_hi and not clashes(dict(spec, freq_mhz=f), jobs):
+                return f
+    return None
+
+
+def role_check(fleet, p, want):
+    """Can this Pi play `want` in a job? Raises if not; returns True when it has to be
+    flashed for it (a board found away from home is taken home afterwards too)."""
+    if p.get("access") != "ok":
+        raise ValueError(f"{p['name']}: {p.get('access', 'unknown')}")
+    if p.get("busy"):
+        raise ValueError(f"{p['name']} is busy with job {p['busy']}")
+    role, home = p.get("role"), p.get("home_role")
+    swappable = fleet.can_swap(p["name"]) and role in ("tx", "rx")
+    if role != want and not swappable:
+        raise ValueError(f"{p['name']} runs the {role} firmware and cannot be the "
+                         f"{want.upper()} end")
+    return swappable and (role != want or role != home)
 
 
 def validate(body, fleet, request_ctx, builder=None):
@@ -356,125 +520,235 @@ def validate(body, fleet, request_ctx, builder=None):
     else:
         spec["count_expected"] = int(spec["duration_s"] * 1000 // spec["period_ms"]) + 1
 
+    # rx: one name, a list, or "a,b" -- the page sends a list
+    names = body.get("rx")
+    if isinstance(names, str):
+        names = [n.strip() for n in names.split(",")]
+    if not isinstance(names, list):
+        names = []
+    names = list(dict.fromkeys(full_name(n) for n in names if n))
     pis = {p["name"]: p for p in visible_pis(request_ctx, fleet.list())}
-    tx, rx = pis.get(body.get("tx")), pis.get(body.get("rx"))
-    if not tx or not rx:
-        raise ValueError("choose a TX Pi and an RX Pi from the list")
-    if tx["name"] == rx["name"]:
-        raise ValueError("TX and RX must be different Pis")
-    spec["swap"] = []
-    for p, want in ((tx, "tx"), (rx, "rx")):
-        if p.get("access") != "ok":
-            raise ValueError(f"{p['name']}: {p.get('access', 'unknown')}")
-        role, home = p.get("role"), p.get("home_role")
-        swappable = fleet.can_swap(p["name"]) and role in ("tx", "rx")
-        if role != want and not swappable:
-            raise ValueError(f"{p['name']} runs the {role} firmware and cannot be the "
-                             f"{want.upper()} end")
-        # a board found away from home (a job cut off mid-way) is taken home afterwards too
-        if swappable and (role != want or role != home):
-            spec["swap"].append(p["name"])
+    tx = pis.get(full_name(body.get("tx") or ""))
+    rxs = [pis.get(n) for n in names]
+    if not tx or not rxs or not all(rxs):
+        raise ValueError("choose a TX Pi and at least one RX Pi from the list")
+    if tx["name"] in names:
+        raise ValueError("the TX Pi cannot also be one of its receivers")
+    if len(rxs) > MAX_RX:
+        raise ValueError(f"at most {MAX_RX} receivers per job")
+    spec["swap"] = [p["name"] for p, want in [(tx, "tx")] + [(r, "rx") for r in rxs]
+                    if role_check(fleet, p, want)]
     # A user's build replaces the firmware for this job, so it must fit the board, and the
-    # board must be one the gateway can flash back afterwards.
+    # board must be one the gateway can flash back afterwards. Custom RX code goes on
+    # EVERY receiver the job starts with.
     spec["client"] = request_ctx.get("client")
     spec["custom"] = {}
-    for p, want in ((tx, "tx"), (rx, "rx")):
+    for want, group in (("tx", [tx]), ("rx", rxs)):
         build_id = body.get("custom_" + want)
         if not build_id:
             continue
-        if not builder or not fleet.can_swap(p["name"]):
-            raise ValueError(f"{p['name']} cannot take custom firmware")
+        if not builder:
+            raise ValueError("this gateway cannot load custom firmware")
         meta, _ = builder.get(build_id)
         if meta["role"] != want:
             raise ValueError(f"build {build_id} is {meta['role'].upper()} firmware, not {want.upper()}")
-        if meta["mcu"] != p["mcu"]:
-            raise ValueError(f"build {build_id} is for {meta['mcu']} but {p['name']} is "
-                             f"{p['mcu']}: compile it again for this Pi")
+        for p in group:
+            if not fleet.can_swap(p["name"]):
+                raise ValueError(f"{p['name']} cannot take custom firmware")
+            if meta["mcu"] != p["mcu"]:
+                raise ValueError(f"build {build_id} is for {meta['mcu']} but {p['name']} is "
+                                 f"{p['mcu']}: compile it again for this Pi")
+            if p["name"] not in spec["swap"]:
+                spec["swap"].append(p["name"])
         spec["custom"][want] = {"build": build_id, "md5": meta["md5"]}
-        if p["name"] not in spec["swap"]:
-            spec["swap"].append(p["name"])
-    spec["tx"], spec["rx"] = tx["name"], rx["name"]
-    return spec, tx, rx
+    spec["share_channel"] = bool(body.get("share_channel"))
+    spec["tx"], spec["rx"] = tx["name"], names
+    return spec, tx, rxs
 
 
-def run_job(job, fleet, results_dir, builder=None):
-    s = job.spec
+def job_args(s):
     freq = int(round(s["freq_mhz"] * 1e6))
     common = ["--sf", s["sf"], "--bw", s["bw"], "--cr", s["cr"], "--freq", freq]
-    tx_s = s["duration_s"]
     # RX --seconds is only a backstop: run_job stops it RX_TAIL_S after the TX ends
-    rx_args = ["rx", *common, "--seconds", round(tx_s + 60, 1)]
+    rx_args = ["rx", *common, "--seconds", round(s["duration_s"] + 60, 1)]
     tx_args = ["tx", *common, "--pow", s["pow"], "--size", s["size"],
                "--period-us", s["period_ms"] * 1000]
     tx_args += (["--seconds", s["duration_s"]] if s["stop_by"] == "seconds"
                 else ["--count", s["count"]])
-    ready = threading.Event()
+    return rx_args, tx_args
 
-    def pump(pi, args):
-        proc = subprocess.Popen(fleet.ssh_cmd(pi, args), stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        job.procs[pi["name"]] = proc
-        for raw in proc.stdout:
-            line = raw.decode(errors="replace").strip()
-            try:
-                ev = json.loads(line)
-            except ValueError:
-                ev = {"event": "text", "text": line, "t": round(time.time(), 3)}
-            job.logs[pi["name"]].append(ev)
-            if ev.get("event") == "ready":
-                ready.set()
-            if ev.get("event") == "error":
-                ready.set()                 # unblock; the error is reported below
-        proc.wait()
-        return proc.returncode
 
-    saved = {}                              # pi name -> its settings before the swap
+def pump(job, fleet, pi, args, on_event=None):
+    """Run the agent on one Pi and collect its events into the job's log for that Pi.
+    Each event gets `gt`, the gateway's clock when it arrived."""
+    name = pi["name"]
+    proc = subprocess.Popen(fleet.ssh_cmd(pi, args), stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    with job.lock:
+        job.procs[name] = proc
+        late = job.closing
+    if late:                                # the job ended while this one was starting
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+    for raw in proc.stdout:
+        line = raw.decode(errors="replace").strip()
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            ev = {"event": "text", "text": line, "t": round(time.time(), 3)}
+        ev["gt"] = round(time.time(), 3)
+        job.logs[name].append(ev)
+        if on_event:
+            on_event(ev)
+    proc.wait()
+    return proc.returncode
+
+
+def listen(job, fleet, pi, rx_args):
+    """One receiver, for as long as the job runs. Blocks; run it in a thread."""
+    name = pi["name"]
+    info, ready = job.receivers[name], job.ready[name]
+
+    def seen(ev):
+        if ev.get("event") == "ready":
+            info["ready_gt"] = ev["gt"]
+            info["state"] = "listening"
+            ready.set()
+        elif ev.get("event") == "error":
+            info["state"], info["error"] = "failed", ev.get("error")
+            ready.set()
+
+    info["state"] = "starting"
+    try:
+        pump(job, fleet, pi, rx_args, seen)
+    except Exception as e:                                    # noqa: BLE001
+        info["state"], info["error"] = "failed", str(e)
+    if info["state"] == "listening":
+        info["state"] = "stopped"
+    elif info["state"] == "starting":
+        info["state"], info["error"] = "failed", info["error"] or "stopped before it was ready"
+    ready.set()
+
+
+def prepare(job, fleet, pi, want, builder=None):
+    """Save the board's STATUS, then load the firmware its part in the job needs."""
+    name, log = pi["name"], job.logs[pi["name"]]
+    st = fleet.read_status(pi, log)
+    with job.lock:
+        job.saved[name] = st
+    custom = job.spec["custom"].get(want) if name in job.spec["swap"] else None
+    if custom and not (want == "rx" and job.receivers[name]["joined"]):
+        fleet.flash(pi, want, log, data=builder.get(custom["build"])[1])
+    elif st["role"] != want:
+        fleet.flash(pi, want, log)
+
+
+def in_parallel(fn, items):
+    """Run fn on each item at once; return the errors."""
+    errs = []
+
+    def one(x):
+        try:
+            fn(x)
+        except Exception as e:                                # noqa: BLE001
+            errs.append(str(e))
+    ts = [threading.Thread(target=one, args=(x,)) for x in items]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    return errs
+
+
+def join_receiver(job, fleet, pi, swap):
+    """A receiver added to a running job: load RX firmware if needed, then listen."""
+    name = pi["name"]
+    info = job.receivers[name]
+    try:
+        if swap:
+            info["state"] = "loading RX firmware"
+            prepare(job, fleet, pi, "rx")
+        if job.closing:
+            info["state"], info["error"] = "failed", "the job ended before it was ready"
+            return
+        listen(job, fleet, pi, job_args(job.spec)[0])
+    except Exception as e:                                    # noqa: BLE001
+        info["state"], info["error"] = "failed", str(e)
+        job.ready[name].set()
+
+
+def run_job(job, fleet, results_dir, builder=None):
+    s = job.spec
+    rx_args, tx_args = job_args(s)
+    rx_threads = []
     state, error = "failed", "interrupted"
     try:
-        for pi, want in ((job.rx, "rx"), (job.tx, "tx")):
-            if pi["name"] in s["swap"]:
-                log = job.logs[pi["name"]]
-                saved[pi["name"]] = st = fleet.read_status(pi, log)
-                custom = s["custom"].get(want)
-                if custom:
-                    job.state = f"loading custom {want.upper()} firmware on {pi['name']}"
-                    fleet.flash(pi, want, log, data=builder.get(custom["build"])[1])
-                elif st["role"] != want:
-                    job.state = f"loading {want.upper()} firmware on {pi['name']}"
-                    fleet.flash(pi, want, log)
-        job.state = "starting receiver"
-        rx_t = threading.Thread(target=pump, args=(job.rx, rx_args))
-        rx_t.start()
-        if not ready.wait(25) or not any(e.get("event") == "ready" for e in job.logs[job.rx["name"]]):
-            raise RuntimeError(f"{job.rx['name']} did not start listening")
+        todo = [(job.pis[n], "rx") for n in job.rx_names] + [(job.tx, "tx")]
+        todo = [(p, w) for p, w in todo if p["name"] in s["swap"]]
+        if todo:
+            job.state = "loading firmware on " + ", ".join(p["name"] for p, _ in todo)
+            errs = in_parallel(lambda pw: prepare(job, fleet, pw[0], pw[1], builder), todo)
+            if errs:
+                raise RuntimeError("; ".join(errs))
+        job.state = "starting receivers"
+        first = job.rx_names
+        for n in first:
+            t = threading.Thread(target=listen, args=(job, fleet, job.pis[n], rx_args))
+            t.start()
+            rx_threads.append(t)
+        for n in first:
+            if not job.ready[n].wait(25) or job.receivers[n]["state"] != "listening":
+                raise RuntimeError(f"{n} did not start listening"
+                                   + (f": {job.receivers[n]['error']}"
+                                      if job.receivers[n]["error"] else ""))
         job.state = "transmitting"
         if not job.stop_requested:
-            pump(job.tx, tx_args)
+            pump(job, fleet, job.tx, tx_args)
         job.state = "collecting"
         time.sleep(RX_TAIL_S)               # let the last packet in flight land
-        job.tell(job.rx["name"], "stop")
-        rx_t.join(30)
-        job.summary = summarize(job)
-        errs = [f"{n}: {e['error']}" for n, evs in job.logs.items()
-                for e in evs if e.get("event") == "error"]
+        with job.lock:
+            job.closing = True
+            names = job.rx_names
+        for n in names:
+            job.tell(n, "stop")
+        for t in rx_threads:
+            t.join(30)
+        tx_errs = [e["error"] for e in job.logs[job.tx["name"]] if e.get("event") == "error"]
+        rx_errs = [f"{n}: {job.receivers[n]['error']}" for n in first
+                   if job.receivers[n]["state"] == "failed"]
+        errs = [f"{job.tx['name']}: {e}" for e in tx_errs] + rx_errs
         state, error = ("failed" if errs else "done"), "; ".join(errs) or None
     except Exception as e:                                    # noqa: BLE001
         state, error = "failed", str(e)
     finally:
-        for p in job.procs.values():        # closing stdin = EOF = the agent stops too
+        with job.lock:
+            job.closing = True
+            procs = list(job.procs.values())
+        for p in procs:                     # closing stdin = EOF = the agent stops too
             try:
                 p.stdin.close()
             except OSError:
                 pass
-        for p in job.procs.values():        # the serial port must be free before flashing
+        for t in job.helpers:               # a late receiver may still be loading firmware
+            t.join(180)
+        with job.lock:
+            procs = list(job.procs.values())
+        for p in procs:                     # the serial port must be free before flashing
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
             try:
                 p.wait(15)
             except subprocess.TimeoutExpired:
                 p.kill()
+        job.summary = summarize(job)
         # Back to its own firmware and settings, on every path out of the job. Only then
         # is the job finished: the page must not offer a board that is still being flashed.
-        for name, st in saved.items():
-            pi = job.tx if name == job.tx["name"] else job.rx
+        for name, st in list(job.saved.items()):
+            pi = job.pis[name]
             home = FLASHABLE[name][1]
             job.state = f"restoring {name}"
             ok = False
@@ -486,58 +760,153 @@ def run_job(job, fleet, results_dir, builder=None):
                 state = "failed"
                 error = "; ".join(x for x in (error, f"{name} NOT restored: {e}") if x)
                 fleet.mark_repair(name, str(e), st)
-            if job.summary:
-                job.summary["boards_restored"][name] = ok
+            job.summary["boards_restored"][name] = ok
         job.state, job.error = state, error
-        fleet.release([job.tx["name"], job.rx["name"]])
+        fleet.release(list(job.pis))
         fleet.cache_t = 0.0                 # roles may have changed: ask the boards again
         os.makedirs(results_dir, exist_ok=True)
         with open(os.path.join(results_dir, f"job-{job.id}.json"), "w") as f:
             json.dump(job.view(), f, indent=1)
 
 
+def own_packet(job, e):
+    """Did this job's transmitter send this packet? Its SF/BW must match -- and while the
+    channel is shared, its TX power too, the only other thing a packet says about its
+    sender."""
+    if not e.get("cfg_match"):
+        return False
+    if job.spec.get("shared_with") and e.get("pow_dbm") is not None:
+        return e["pow_dbm"] == job.spec["pow"]
+    return True
+
+
 def summarize(job):
-    tx_ev = next((e for e in job.logs[job.tx["name"]] if e.get("event") == "sent"), None)
-    pk = [e for e in job.logs[job.rx["name"]] if e.get("event") == "packet"]
-    if tx_ev:
-        lo, hi = tx_ev["seq_first"], tx_ev["seq_end"]
-        mine = [e for e in pk if e.get("cfg_match") and lo <= e["seq"] < hi]
-    else:
-        mine = [e for e in pk if e.get("cfg_match")]
-    ok = [e for e in mine if e["crc_ok"]]
-    uniq = {e["seq"] for e in ok}
+    """Per receiver: delivered = unique CRC-ok sequence numbers it owed / packets it owed."""
+    started, tx_ev = job.tx_event("started"), job.tx_event("sent")
     sent = tx_ev["sent"] if tx_ev else None
+    hi = tx_ev["seq_end"] if tx_ev else None
+    receivers = {}
+    for name, info in job.receivers.items():
+        pk = [e for e in job.logs[name] if e.get("event") == "packet"]
+        lo = seq_from(job, name)
+        if started:
+            mine = [e for e in pk if own_packet(job, e) and e["seq"] >= started["seq_first"]
+                    and (hi is None or e["seq"] < hi)]
+            if lo is not None and mine:     # it did hear an earlier packet: owe from there
+                lo = min(lo, min(e["seq"] for e in mine))
+            mine = [e for e in mine if lo is not None and e["seq"] >= lo]
+        else:
+            mine = []
+        ok = [e for e in mine if e["crc_ok"]]
+        uniq = {e["seq"] for e in ok}
+        owed = max(hi - lo, 0) if hi is not None and lo is not None else None
 
-    def stat(key):
-        v = [e[key] for e in ok]
-        return {"mean": round(sum(v) / len(v), 2), "min": min(v), "max": max(v)} if v else None
+        def stat(key):
+            v = [e[key] for e in ok]
+            return {"mean": round(sum(v) / len(v), 2), "min": min(v), "max": max(v)} if v else None
 
+        receivers[name] = {"joined": info["joined"], "state": info["state"],
+                           "error": info["error"], "seq_from": lo, "owed": owed,
+                           "received_crc_ok": len(uniq),
+                           "crc_fail": sum(1 for e in mine if not e["crc_ok"]),
+                           "other_packets": len(pk) - len(mine),
+                           "pdr": round(len(uniq) / owed, 3) if owed else None,
+                           "rssi_dbm": stat("rssi_dbm"), "snr_db": stat("snr_db"),
+                           "fei_hz": stat("fei_hz")}
     restored = {n: next((e.get("ok") for e in evs if e.get("event") == "restored"), None)
                 for n, evs in job.logs.items()}
-    return {"sent": sent, "received_crc_ok": len(uniq),
-            "crc_fail": sum(1 for e in mine if not e["crc_ok"]),
-            "other_packets": len(pk) - len(mine),
-            "pdr": round(len(uniq) / sent, 3) if sent else None,
-            "rssi_dbm": stat("rssi_dbm"), "snr_db": stat("snr_db"), "fei_hz": stat("fei_hz"),
+    return {"sent": sent, "receivers": receivers,
+            "shared_with": job.spec.get("shared_with") or [],
             "airtime_ms": tx_ev.get("airtime_us", 0) / 1000 if tx_ev else None,
             "boards_restored": restored}
 
 
 # ───────────────────────────────────────────────────────────── http ──
 class Gateway:
-    def __init__(self, fleet, results_dir, builder=None):
+    def __init__(self, fleet, results_dir, builder=None, peers_url=None):
         self.fleet, self.results_dir, self.builder = fleet, results_dir, builder
+        self.peers_url = peers_url              # the broker's list of other groups' channels
         self.jobs = {}
+        self.lock = threading.Lock()        # the channel check and the claim are one step
+
+    def live(self):
+        return [j for j in self.jobs.values() if j.live()]
 
     def submit(self, body, ctx):
-        spec, tx, rx = validate(body, self.fleet, ctx, self.builder)
-        job = Job(spec, tx, rx)
-        taken = self.fleet.claim([tx["name"], rx["name"]], job.id)
-        if taken:
-            raise ValueError(f"busy with another job: {', '.join(taken)}")
-        self.jobs[job.id] = job
+        spec, tx, rxs = validate(body, self.fleet, ctx, self.builder)
+        if not spec["share_channel"]:
+            other = clashes(spec, [_Foreign(x) for x in foreign_live(self.peers_url)])
+            if other:
+                alt = free_freq(spec, self.live() + [_Foreign(x) for x in
+                                                     foreign_live(self.peers_url)])
+                raise ValueError(
+                    f"{spec['freq_mhz']} MHz at {spec['bw'] / 1000:g} kHz overlaps another "
+                    f"group's job ({other[0].spec['freq_mhz']} MHz at "
+                    f"{other[0].spec['bw'] / 1000:g} kHz), which is running now. Two "
+                    f"transmitters on one channel collide. "
+                    + (f"Try {alt} MHz, or tick Share the channel to run on it on purpose."
+                       if alt else "Tick Share the channel to run on it on purpose."))
+        with self.lock:
+            live = self.live()
+            hit = clashes(spec, live)
+            if hit and not spec["share_channel"]:
+                j = hit[0]
+                alt = free_freq(spec, live)
+                raise ValueError(
+                    f"{spec['freq_mhz']} MHz at {spec['bw'] / 1000:g} kHz overlaps job {j.id} "
+                    f"({j.tx['name']} → {', '.join(j.rx_names)}, {j.spec['freq_mhz']} MHz at "
+                    f"{j.spec['bw'] / 1000:g} kHz), which is running now. Two transmitters on "
+                    f"one channel collide. "
+                    + (f"Try {alt} MHz, or tick Share the channel to run on it on purpose."
+                       if alt else "Tick Share the channel to run on it on purpose."))
+            job = Job(spec, tx, rxs)
+            # Both jobs record the sharing: the running one's receivers hear the new
+            # transmitter too, so its scoring changes the same way.
+            spec["shared_with"] = []
+            for j in hit:
+                same = all(j.spec[k] == spec[k] for k in ("sf", "bw", "pow"))
+                spec["shared_with"].append({"job": j.id, "tx": j.tx["name"], "same_signature": same})
+                j.spec.setdefault("shared_with", []).append(
+                    {"job": job.id, "tx": tx["name"], "same_signature": same})
+            taken = self.fleet.claim(list(job.pis), job.id)
+            if taken:
+                raise ValueError(f"busy with another job: {', '.join(taken)}")
+            self.jobs[job.id] = job
         threading.Thread(target=run_job, args=(job, self.fleet, self.results_dir, self.builder),
                          daemon=True).start()
+        return job
+
+    def join(self, job_id, body, ctx):
+        """Add a receiver to a running job. It hears the same broadcast, and is scored on
+        the packets sent after it starts listening."""
+        job = self.jobs.get(job_id)
+        if not job:
+            raise LookupError("no such job")
+        name = full_name(body.get("rx") or "")
+        if not job.live() or job.closing:
+            raise ValueError("this job is no longer running")
+        if name in job.pis:
+            raise ValueError(f"{name} is already in this job")
+        if len(job.receivers) >= MAX_RX:
+            raise ValueError(f"this job already has {MAX_RX} receivers")
+        pis = {p["name"]: p for p in visible_pis(ctx, self.fleet.list())}
+        p = pis.get(name)
+        if not p:
+            raise ValueError("choose an RX Pi from the list")
+        swap = role_check(self.fleet, p, "rx")
+        if self.fleet.claim([name], job.id):
+            raise ValueError(f"{name} is busy with another job")
+        with job.lock:
+            if job.closing:
+                self.fleet.release([name])
+                raise ValueError("this job is no longer running")
+            job.add_receiver(p, joined=True)
+            if swap:
+                job.spec["swap"].append(name)
+            t = threading.Thread(target=join_receiver, args=(job, self.fleet, p, swap),
+                                 daemon=True)
+            job.helpers.append(t)
+        t.start()
         return job
 
     def repair(self, name):
@@ -560,6 +929,12 @@ class Gateway:
             self.fleet.cache_t = 0.0
         finally:
             self.fleet.release([name])
+
+
+class _Foreign:
+    """Another group's running job, as clashes() and free_freq() need it."""
+    def __init__(self, d):
+        self.spec = {"freq_mhz": float(d["freq_mhz"]), "bw": int(d["bw"])}
 
 
 def make_handler(gw):
@@ -611,6 +986,8 @@ def make_handler(gw):
             m = re.match(r"^/api/jobs/([\w-]+)(/download)?$", u.path)
             if m and m.group(1) in gw.jobs:
                 j = gw.jobs[m.group(1)]
+                if "brief" in q:
+                    return self.send(200, j.brief())
                 if m.group(2):
                     return self.send(200, json.dumps(j.view(), indent=1), "application/json",
                                      {"Content-Disposition": f'attachment; filename="lora-job-{j.id}.json"'})
@@ -624,6 +1001,17 @@ def make_handler(gw):
             return self.send(404, {"error": "not found"})
 
         def do_POST(self):
+            m = re.match(r"^/api/jobs/([\w-]+)/receivers$", urlparse(self.path).path)
+            if m:
+                try:
+                    n = int(self.headers.get("Content-Length", 0))
+                    b = json.loads(self.rfile.read(min(n, 10000)) or b"{}")
+                    j = gw.join(m.group(1), b, self.ctx())
+                    return self.send(200, {"id": j.id, "rx": j.rx_names})
+                except LookupError as e:
+                    return self.send(404, {"error": str(e)})
+                except ValueError as e:
+                    return self.send(400, {"error": str(e)})
             m = re.match(r"^/api/jobs/([\w-]+)/stop$", urlparse(self.path).path)
             if m:
                 j = gw.jobs.get(m.group(1))
@@ -681,7 +1069,13 @@ def main():
                     help="the LoRa_Sensing firmware_backup folder; enables role swaps on the "
                          "boards in FLASHABLE. Absent = each board keeps its fixed role.")
     ap.add_argument("--results", default=os.path.expanduser("~/lora-gateway/results"))
+    ap.add_argument("--hide-others", action="store_true",
+                    help="list only the --pis Pis (a group gateway started by broker.py)")
+    ap.add_argument("--peers", default=None,
+                    help="URL listing other groups' live channels (set by broker.py)")
     a = ap.parse_args()
+    global HIDE_OTHERS
+    HIDE_OTHERS = a.hide_others
     host = a.host or subprocess.run(["tailscale", "ip", "-4"], capture_output=True,
                                     text=True).stdout.split()[0]
     if not os.path.exists(PAGE_PATH):
@@ -690,7 +1084,7 @@ def main():
     builder = (Builder(os.path.join(a.firmware, "source"), os.path.join(a.results, "builds"))
                if a.firmware else None)
     fleet = Fleet(ssh_key=a.ssh_key, enabled=enabled, firmware_dir=a.firmware, state_dir=a.results)
-    gw = Gateway(fleet, a.results, builder)
+    gw = Gateway(fleet, a.results, builder, peers_url=a.peers)
     srv = ThreadingHTTPServer((host, a.port), make_handler(gw))
     print(f"[gateway] http://{host}:{a.port}/   results -> {a.results}", flush=True)
     srv.serve_forever()

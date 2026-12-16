@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LoRa Gateway · pick your Pis</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f6f7f9; --panel: #fcfcfb; --ink: #0b0b0b; --muted: #52514e; --line: #e3e2de;
+    --accent: #2a62d4; --accent-ink: #ffffff; --ok-text: #006300; --bad-text: #b3261e; --warn-text: #8a5a00;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { color-scheme: dark; --bg: #121211; --panel: #1a1a19; --ink: #f0efec; --muted: #c3c2b7;
+            --line: #2f2f2c; --accent: #6d9cff; --accent-ink: #0d1117;
+            --ok-text: #5fcf8e; --bad-text: #ff8a80; --warn-text: #e6b450; }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 760px; padding: 18px 20px 40px; display: grid; gap: 16px; }
+  h1 { margin: 0; font-size: 20px; }
+  h2 { font-size: 15px; margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  p { margin: 4px 0 0; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; }
+  td.pick { width: 36px; }
+  label.row { display: contents; }
+  .ok { color: var(--ok-text); } .bad { color: var(--bad-text); } .warn { color: var(--warn-text); } .muted, .hint { color: var(--muted); }
+  .hint { font-size: 13px; }
+  .err { color: var(--bad-text); font-size: 14px; margin: 8px 0 0; }
+  button { font: inherit; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 6px 14px; cursor: pointer; }
+  button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  .actions { display: flex; gap: 10px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>LoRa Gateway</h1>
+    <p class="muted">Pick the Pis for your experiment. You get your own gateway for them: only you see those Pis and your jobs, and nobody else can use them until you release them.</p>
+  </header>
+
+  <section id="minebox" hidden>
+    <h2>Your gateways</h2>
+    <table><thead><tr><th>Pis</th><th></th></tr></thead><tbody id="mine"></tbody></table>
+  </section>
+
+  <section>
+    <h2>Pick your Pis <button type="button" id="refresh">Refresh</button></h2>
+    <table>
+      <thead><tr><th></th><th>Pi</th><th>State</th></tr></thead>
+      <tbody id="pis"><tr><td colspan="3" class="muted">Looking for the Pis…</td></tr></tbody>
+    </table>
+    <div class="actions">
+      <button class="primary" type="button" id="open" disabled>Open my gateway</button>
+      <span class="hint" id="count">Tick at least two: one transmits, the others receive.</span>
+    </div>
+    <p class="err" id="err"></p>
+    <p class="hint" id="idle"></p>
+  </section>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const el = (tag, attrs = {}, text) => { const n = document.createElement(tag); for (const k in attrs) n.setAttribute(k, attrs[k]); if (text != null) n.textContent = text; return n; };
+const short = n => n.replace(/^raspberrypi-/, "pi");
+const picked = () => [...document.querySelectorAll('input[name="pi"]:checked')].map(b => b.value);
+
+function sync() {
+  const n = picked().length;
+  $("#open").disabled = n < 2;
+  $("#count").textContent = n < 2 ? "Tick at least two: one transmits, the others receive." : `${n} Pis: ${picked().map(short).join(", ")}`;
+}
+
+async function load() {
+  $("#refresh").disabled = true;
+  let d;
+  try { d = await (await fetch("/api/pis")).json(); } catch (e) { $("#err").textContent = "The gateway did not answer."; $("#refresh").disabled = false; return; }
+  $("#refresh").disabled = false;
+  const keep = new Set(picked());
+  const body = $("#pis"); body.replaceChildren();
+  for (const p of d.pis) {
+    const tr = el("tr"), td = el("td", {class: "pick"});
+    const free = p.online && !p.group && !p.repair;
+    const st = p.group === "other" ? ["in use by another session", "warn"]
+      : p.group ? ["in your gateway", "ok"]
+      : p.repair ? ["needs repair: ask the lab", "bad"]
+      : !p.online ? ["offline", "muted"] : ["free", "ok"];
+    if (free) {
+      const cb = el("input", {type: "checkbox", name: "pi", value: p.name, "aria-label": "use " + p.name});
+      cb.checked = keep.has(p.name); cb.onchange = sync; td.append(cb);
+    }
+    tr.append(td, el("td", {}, p.name), el("td", {class: st[1]}, st[0]));
+    tr.onclick = e => { const cb = tr.querySelector("input"); if (cb && e.target !== cb) { cb.checked = !cb.checked; sync(); } };
+    body.append(tr);
+  }
+  if (!d.pis.length) body.append(Object.assign(el("tr"), {innerHTML: '<td colspan="3" class="muted">No Pis found.</td>'}));
+  const mine = $("#mine"); mine.replaceChildren();
+  for (const g of d.groups) {
+    const tr = el("tr"), a = el("a", {href: g.url}, "Open");
+    tr.append(el("td", {}, g.pis.map(short).join(", ")), Object.assign(el("td"), {}));
+    tr.lastChild.append(a);
+    mine.append(tr);
+  }
+  $("#minebox").hidden = !d.groups.length;
+  $("#idle").textContent = `Your Pis are released when you press Release on your gateway, or after ${d.idle_min} minutes with the page closed and no job running.`;
+  sync();
+}
+
+$("#open").onclick = async () => {
+  $("#open").disabled = true; $("#err").textContent = ""; $("#count").textContent = "Starting your gateway…";
+  try {
+    const r = await fetch("/api/groups", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({pis: picked()})});
+    const j = await r.json();
+    if (r.ok) { location.href = j.url; return; }
+    $("#err").textContent = j.error;
+  } catch (e) { $("#err").textContent = "The gateway did not answer."; }
+  load();
+};
+$("#refresh").onclick = load;
+load();
+setInterval(load, 10000);
+</script>
+</body>
+</html>
