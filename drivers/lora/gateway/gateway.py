@@ -61,8 +61,8 @@ FLASHABLE = {"raspberrypi-01": ("TEENSY41", "tx"),      # UART carrier board (PO
              "raspberrypi-04": ("TEENSY40", "rx"),      # roles from their firmware (2026-12-03)
              "raspberrypi-05": ("TEENSY40", "rx"),
              "raspberrypi-06": ("TEENSY41", "rx"),      # USB bcdDevice 0280 = Teensy 4.1 (2026-12-16)
-             "raspberrypi-07": ("TEENSY40", "rx"),
-             "raspberrypi-08": ("TEENSY40", "tx"),
+             "raspberrypi-07": ("TEENSY41", "rx"),      # USB bcdDevice 0280 = Teensy 4.1 (checked 2026-12-16)
+             "raspberrypi-08": ("TEENSY41", "tx"),      # USB bcdDevice 0280 = Teensy 4.1 (checked 2026-12-16)
              "raspberrypi-09": ("TEENSY41", "tx"),
              "raspberrypi-16": ("TEENSY40", "rx"),
              "raspberrypi-18": ("TEENSY40", "rx")}
