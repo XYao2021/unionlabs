@@ -18,6 +18,8 @@
 #include <stdexcept>
 #include <cmath>
 #include <unistd.h>
+#include <algorithm>
+#include <chrono>
 
 #include <uhd/usrp/multi_usrp.hpp>
 #include <uhd/utils/safe_main.hpp>
@@ -30,6 +32,7 @@
 #include "transceiver.hpp"
 #include "filters.hpp"
 #include "synchronization.hpp"
+#include "preamble_eq.hpp"
 #include "timing_recovery.hpp"
 #include "frequency_offset.hpp"
 #include "phase_offset.hpp"
@@ -62,7 +65,7 @@ struct PHYSICAL_CONFIG {
     // Message
     std::string data_type     = "float";
     std::string preamble_type = "m-sequence";
-    int         preamble_length = 5;       // m for m-sequence
+    int         preamble_length = 6;       // m for m-sequence (63 symbols)
     bool        add_preamble  = true;
     int         ack_length    = 0;
 
@@ -183,10 +186,12 @@ struct PHYSICAL_CONFIG {
     float       tx_scale        = 1.0f;    // single-carrier TX digital back-off
     bool        allow_rate_coercion = false;  // transmit even on a rate UHD changed
     size_t      tx_spb          = 0;       // send-loop chunk size (0 = device default)
+    double      tx_lead_us      = 64.0;    // silent lead-in before each burst (us), lets the TX front end settle
 
-    // Timing recovery loop
-    float       timing_loop_bw  = 0.015f;
-    float       timing_damping  = 0.707f;
+    // Symbol timing recovery (timing_interp.hpp): integer | interp | gardner | oerder
+    std::string timing_mode     = "interp";
+    float       timing_loop_bw  = 0.002f;   // gardner only (BnT)
+    float       timing_damping  = 0.707f;   // gardner only
 
     // Carrier frequency offset (CFO)
     // Cross-burst EMA smoothing of the per-burst CFO estimate.
@@ -201,9 +206,11 @@ struct PHYSICAL_CONFIG {
     float       phase_damping   = 0.707f;
 
     // Equaliser
-    int         eq_taps         = 11;
-    float       eq_mu           = 0.3f;      // NLMS step (fallback DD tracking)
-    std::string eq_type         = "None";   // LMS diverges on real signal; see main.cpp
+    // Equaliser (preamble_eq.hpp): none | ls | lms | dfe
+    int         eq_taps         = 11;        // feed-forward taps (odd)
+    int         eq_fb_taps      = 3;         // dfe feedback taps
+    float       eq_mu           = 0.01f;     // NLMS step for lms / dfe+eq_dd
+    std::string eq_type         = "None";
     // With a complex (Zadoff-Chu) preamble the LS-trained equalizer is exact when
     // frozen, so decision-directed tracking is OFF by default (it can diverge on
     // noisy dense QAM). Turn on with --eq_dd for slowly time-varying channels.
@@ -488,10 +495,50 @@ private:
         std::cout << m.str() << "\n";
     }
 
+    // External reference (--ref external|mimo): make sure the radio actually
+    // locked to it. set_clock_source() alone succeeds even with no cable on REF IN,
+    // and an unlocked radio quietly runs on its own oscillator (then dense QAM
+    // fails for reasons that look like a modem bug).
+    // Seen on the WINGS testbed (2026-12-10): one N210 acquires the
+    // shared 10 MHz on only about half of the switch-overs; when it misses, it
+    // stays unlocked indefinitely (LO wandering by +-100 kHz) until the source is
+    // toggled again. So: wait up to ~1.5 s, and if still unlocked flip to
+    // internal and back, up to 8 times. Runs before the LO is tuned.
+    static void ensure_ref_lock(uhd::usrp::multi_usrp::sptr& u, const std::string& ref,
+                                const char* side) {
+        if (ref == "internal") return;
+        bool locked = false, have = false;
+        int attempt = 0;
+        try {
+            auto names = u->get_mboard_sensor_names(0);
+            have = std::find(names.begin(), names.end(), "ref_locked") != names.end();
+            for (attempt = 1; have && attempt <= 8 && !locked; ++attempt) {
+                if (attempt > 1) {                    // re-trigger acquisition
+                    u->set_clock_source("internal");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                    u->set_clock_source(ref);
+                }
+                for (int i = 0; i < 15 && !locked; ++i) {
+                    locked = u->get_mboard_sensor("ref_locked", 0).to_bool();
+                    if (!locked) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+            }
+        } catch (const std::exception&) {}
+        std::cout << "[REF] " << side << " clock source '" << ref << "': "
+                  << (!have ? "no ref_locked sensor on this device"
+                            : locked ? "LOCKED"
+                                     : "NOT locked after 8 tries (check the 10 MHz cable "
+                                       "and level on REF IN) -- running UNSYNCHRONISED")
+                  << (have && locked && attempt > 2
+                          ? " (after " + std::to_string(attempt - 1) + " tries)" : std::string())
+                  << std::endl;
+    }
+
     void setup_tx_usrp() {
         if (!cfg_.tx_subdev.empty())
             tx_usrp_->set_tx_subdev_spec(cfg_.tx_subdev);
         tx_usrp_->set_clock_source(cfg_.ref);
+        ensure_ref_lock(tx_usrp_, cfg_.ref, "TX");
         tx_usrp_->set_tx_rate(cfg_.tx_rate);
         uhd::tune_request_t req(cfg_.tx_freq);
         tx_usrp_->set_tx_freq(req);
@@ -537,6 +584,7 @@ private:
         if (!cfg_.rx_subdev.empty())
             rx_usrp_->set_rx_subdev_spec(cfg_.rx_subdev);
         rx_usrp_->set_clock_source(cfg_.ref);
+        ensure_ref_lock(rx_usrp_, cfg_.ref, "RX");
         rx_usrp_->set_rx_rate(cfg_.rx_rate);
         uhd::tune_request_t req(cfg_.rx_freq);
         rx_usrp_->set_rx_freq(req);
@@ -573,7 +621,7 @@ private:
             threads_.emplace_back(transmit_thread,
                 tx_usrp_, std::ref(shaped_fifo_),
                 cfg_.tx_rate, tx_ch, cfg_.uhd_timeout / 1000.0,
-                std::ref(stop_flag_), cfg_.tx_scale, cfg_.tx_spb);
+                std::ref(stop_flag_), cfg_.tx_scale, cfg_.tx_spb, cfg_.tx_lead_us);
             return;
         }
 
@@ -600,7 +648,7 @@ private:
         threads_.emplace_back(transmit_thread,
             tx_usrp_, std::ref(shaped_fifo_),
             cfg_.tx_rate, tx_ch, cfg_.uhd_timeout / 1000.0,
-            std::ref(stop_flag_), cfg_.tx_scale, cfg_.tx_spb);
+            std::ref(stop_flag_), cfg_.tx_scale, cfg_.tx_spb, cfg_.tx_lead_us);
     }
 
     // ── RX pipeline threads ────────────────────────────────
@@ -674,11 +722,12 @@ private:
         //    frequency/phase still happens AFTER this (they need the aligned
         //    preamble at the front of the block).
         threads_.emplace_back([this, preamble_copy, os]() mutable {
-            TimeSync_thread(filtered_fifo_, synced_fifo_,
+            TimeSync_thread_timed(filtered_fifo_, synced_fifo_,
                             preamble_copy,
                             cfg_.U, cfg_.D, os,
                             stop_flag_,
-                            cfg_.message_length, cfg_.sync_threshold);
+                            cfg_.message_length, cfg_.sync_threshold,
+                            cfg_.timing_mode, cfg_.timing_loop_bw, cfg_.timing_damping);
         });
 
         // 7. Carrier frequency offset (CFO) correction — AFTER time sync.
@@ -713,21 +762,52 @@ private:
                 stop_flag_);
         });
 
-        // 9. Channel equaliser
-        EqType et = EqType::LMS;
-        if (cfg_.eq_type == "RLS") et = EqType::RLS;
-        else if (cfg_.eq_type == "DFE") et = EqType::DFE;
+        // 9. Channel equaliser (preamble-trained, see preamble_eq.hpp)
+        peq::Mode em = peq::Mode::None;
+        bool rls_alias = false;
+        if (!peq::parse_mode(cfg_.eq_type, em, &rls_alias)) {
+            std::cerr << "[EQ] unknown --eq_type '" << cfg_.eq_type
+                      << "' (use none | ls | lms | dfe); equaliser OFF\n";
+            em = peq::Mode::None;
+        }
+        if (rls_alias)
+            std::cerr << "[EQ] --eq_type RLS is retired (it diverged on hardware); using ls\n";
 
-        if (cfg_.eq_type != "None") {
+        if (em != peq::Mode::None) {
             Modulator mod2(string_to_mod_type(cfg_.scheme));
-            threads_.emplace_back([this, mod2, preamble_copy, et]() mutable {
-                // Signature: input, output, preamble, mod, eq_type,
-                //            num_taps, step_size, decision_directed, stop
-                channel_eq_thread(phase_fifo_, eq_fifo_,
-                    preamble_copy, mod2,
-                    et, cfg_.eq_taps, cfg_.eq_mu,
-                    cfg_.eq_decision_directed,   // DD tracking after training
-                    stop_flag_);
+            threads_.emplace_back([this, mod2, preamble_copy, em, differential]() mutable {
+                peq::Equalizer proto(em, cfg_.eq_taps, cfg_.eq_fb_taps, cfg_.eq_mu,
+                                     cfg_.eq_decision_directed, mod2.get_constellation());
+                std::cout << "[EQ] type=" << peq::mode_name(em)
+                          << " ff_taps=" << proto.ff_taps() << " fb_taps=" << proto.fb_taps()
+                          << " mu=" << cfg_.eq_mu << " dd=" << cfg_.eq_decision_directed << "\n";
+                const int plen = static_cast<int>(preamble_copy.size());
+                std::pair<size_t, std::vector<std::complex<float>>> msg;
+                DrainGate gate;
+                while (gate.keep_going(stop_flag_, phase_fifo_)) {
+                    if (!phase_fifo_.pop(msg)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        continue;
+                    }
+                    auto& sy = msg.second;
+                    if (static_cast<int>(sy.size()) <= plen) {
+                        sy.clear();
+                        eq_fifo_.push(std::move(msg));
+                        continue;
+                    }
+                    peq::Equalizer eq = proto;                 // fresh per burst
+                    auto out = eq.run(sy, preamble_copy);
+                    std::cout << "[EQ] block=" << msg.first << " delay=" << eq.delay()
+                              << " train_mse_db=" << 10.0 * std::log10(eq.train_mse() + 1e-12) << "\n";
+                    // Strip the preamble. Differential schemes keep the IDEAL last
+                    // preamble symbol as the decoder's phase reference (see the
+                    // no-equaliser path below).
+                    std::vector<std::complex<float>> data;
+                    data.reserve(out.size() - plen + 1);
+                    if (differential) data.push_back(preamble_copy.back());
+                    data.insert(data.end(), out.begin() + plen, out.end());
+                    eq_fifo_.push({msg.first, std::move(data)});
+                }
             });
         } else {
             // No equaliser: still strip the leading preamble here (the equaliser

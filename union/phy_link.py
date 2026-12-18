@@ -35,9 +35,23 @@ import os, sys, struct
 import numpy as np
 
 
+def _csi_window(label, extra=""):
+    """Per-round channel state in the user view (union/console.py): label None starts a
+    new averaging window, a label prints the average since the last start."""
+    try:
+        import console
+    except ImportError:
+        return
+    if label is None:
+        console.window_reset()
+    else:
+        console.window(label, extra)
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  The contract
 # ══════════════════════════════════════════════════════════════════════════════
+
 class PayloadSpec:
     """An algorithm DECLARES its output type + shape. shape=None => any length."""
     def __init__(self, dtype="float32", shape=None):
@@ -157,6 +171,75 @@ class Codec:
 #      falling back — see _check_arq().
 ARQ_SCHEMES = ("stop-and-wait",)
 
+# ── NO ACKNOWLEDGEMENT (--ack none) ────────────────────────────────────────────
+# The ARQ can also be switched off: the modem's plain tx/rx roles instead of
+# source_arq/sink_arq. The source sends every chunk NOACK_DEFAULTS["tx_reps"] times,
+# NOACK_DEFAULTS["interval"] ms apart, and never waits for anything; the sink keeps
+# what passes CRC, stops as soon as the message is complete, or after rx-idle-timeout
+# seconds with no new burst. A chunk lost on every repetition stays lost, so the
+# message arrives incomplete and the receiving algorithm gets nothing for that
+# exchange (its consume() is not called). Both ends MUST use the same --ack.
+#
+# Repetition replaces retransmission, so the defaults favour getting through: three
+# passes, 200 ms apart. Change them with --usrp-set tx_reps=1 interval=100 and so on.
+#
+# Timing is the one thing an ACK used to settle for free. Nothing tells the source the
+# sink is listening, so the source waits `lead` seconds first (--noack-lead: the
+# sink's modem has to start, and UHD takes seconds to open a radio); and nothing
+# tells a sink that hears nothing that the source has given up, so a receive that
+# never completes is abandoned after `guard` seconds.
+NOACK_DEFAULTS = {"tx_reps": 3, "interval": 200, "tx_mode": "burst"}
+NOACK_RX = {"stop_on_complete": 1}
+_ACK_KEYS = ("ack_transport", "ack_port", "timeout", "max_attempts")
+
+
+def noack_cfg(cfg):
+    """The modem options for a plain tx/rx role: the ARQ's own keys removed, since a
+    role that takes no acknowledgement rejects options about one."""
+    return {k: v for k, v in cfg.items() if k.replace("-", "_") not in _ACK_KEYS}
+
+
+def noack_send(sdr, buf, path, lead_s=6.0, **opts):
+    """Transmit one message with no acknowledgement (the modem's plain tx role)."""
+    import time
+    with open(path, "wb") as f:
+        f.write(buf)
+    if lead_s > 0:
+        time.sleep(lead_s)
+    s = sdr.SDR(role="tx")
+    s.set(**NOACK_DEFAULTS)
+    s.set(**noack_cfg(opts))                   # --usrp-set tx_reps / interval win
+    s.set(payload_file=path)
+    s.run()
+
+
+def noack_recv(sdr, path, guard_s=120.0, **opts):
+    """Receive one message with no acknowledgement (the plain rx role). Returns the
+    bytes that passed CRC -- possibly an incomplete message, possibly none."""
+    import subprocess
+    if os.path.exists(path):
+        os.remove(path)
+    s = sdr.SDR(role="rx")
+    s.set(**NOACK_RX)
+    s.set(**noack_cfg(opts))
+    s.set(out_file=path)
+    p = s.popen()
+    try:
+        p.wait(timeout=guard_s)
+    except subprocess.TimeoutExpired:
+        print(f"[link] no-ACK receive: nothing complete after {guard_s:g} s; giving up "
+              f"on this message (raise --noack-lead on the sender, or check the link)",
+              file=sys.stderr)
+        p.terminate()
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+    if not os.path.exists(path):
+        return b""
+    with open(path, "rb") as f:
+        return f.read()
+
 
 def check_arq(scheme, phy, supported=ARQ_SCHEMES):
     """Fail loudly when a PHY is asked for an ARQ policy it does not implement."""
@@ -239,8 +322,9 @@ class PyphyChannel:
         # nothing once the symbols are in hand; the flag only controls printing.
         self.features = bool(features)
         self.rng = np.random.RandomState(seed)
-        self.bps = {"BPSK": 1, "QPSK": 2, "8-PSK": 3, "16-QAM": 4,
-                    "DBPSK": 1, "DQPSK": 2}.get(scheme, 2)
+        self.bps = {"BPSK": 1, "QPSK": 2, "8-PSK": 3, "16-QAM": 4, "32-QAM": 5,
+                    "64-QAM": 6, "128-QAM": 7, "256-QAM": 8, "512-QAM": 9,
+                    "1024-QAM": 10, "DBPSK": 1, "DQPSK": 2}.get(scheme.replace("QAM", "-QAM").replace("--", "-"), 2)
 
     def transfer(self, buf):
         p = self.p
@@ -614,8 +698,11 @@ class PeerLink:
                  rx_ant="RX2", tx_ant="TX/RX", extra_cfg=None, ack_port=5599, chunk=125,
                  lora_backend="sim", lora_port=None, lora_sf=9, lora_cr=5,
                  lora_bw=125000, lora_power=14, lora_snr_db=0.0, lora_medium=None,
-                 lora_timeout=120.0):
+                 lora_timeout=120.0, ack_transport="tcp", noack_lead_s=6.0,
+                 noack_guard_s=120.0):
         import socket, struct as _st
+        self.no_ack = ack_transport == "none"
+        self.noack_lead_s, self.noack_guard_s = float(noack_lead_s), float(noack_guard_s)
         self.socket, self._st = socket, _st
         self.id, self.n = int(node_id), int(n_nodes)
         if not (0 <= self.id < self.n):
@@ -737,6 +824,9 @@ class PeerLink:
     # ── wireless transport (the ARQ byte-pipe, one exchange at a time) ───────
     def _send_wl(self, pid, buf):
         path = os.path.join(self.tmp, f"peer{self.id}_tx.bin")
+        if self.no_ack:
+            return noack_send(self.sdr, buf, path, self.noack_lead_s, tx_args=self.tx_args,
+                              rx_args=self.tx_args, tx_gain=self.tx_gain, **self.cfg)
         open(path, "wb").write(buf)
         self.sdr.source_arq(tx_args=self.tx_args, rx_args=self.tx_args, tx_gain=self.tx_gain,
                             ack_host=self.hosts[pid], max_attempts=50,
@@ -744,6 +834,9 @@ class PeerLink:
 
     def _recv_wl(self, pid):
         path = os.path.join(self.tmp, f"peer{self.id}_rx.bin")
+        if self.no_ack:
+            return noack_recv(self.sdr, path, self.noack_guard_s, rx_args=self.rx_args,
+                              tx_args=self.rx_args, rx_gain=self.rx_gain, **self.cfg)
         if os.path.exists(path):
             os.remove(path)
         self.sdr.sink_arq(rx_args=self.rx_args, tx_args=self.rx_args, rx_gain=self.rx_gain,
@@ -821,7 +914,8 @@ class RadioRoundTrip:
                  down_host=None, down_port=None, freq_hz=915e6,
                  rx_freq_hz=None, tx_freq_hz=None, samp_rate=2e6,
                  symbol_rate=1e6, fec="conv", ack_transport="tcp", ack_timeout_ms=3000,
-                 max_attempts=50, arq="stop-and-wait"):
+                 max_attempts=50, arq="stop-and-wait", noack_lead_s=6.0,
+                 noack_guard_s=120.0):
         # sdr.py lives in the USRP driver (union/ -> repo -> drivers/usrp/python)
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                         "..", "drivers", "usrp", "python"))
@@ -865,6 +959,9 @@ class RadioRoundTrip:
         # RF) or rf (a second RF path, RF B, needs full duplex).
         self.arq = check_arq(arq, "usrp")
         self.max_attempts = int(max_attempts)
+        # --ack none: plain tx/rx roles, no ARQ (see NOACK_DEFAULTS)
+        self.no_ack = ack_transport == "none"
+        self.noack_lead_s, self.noack_guard_s = float(noack_lead_s), float(noack_guard_s)
         if fec_type:
             self.cfg["fec_type"] = fec_type
             if fec_type in ("ldpc", "turbo"):
@@ -878,13 +975,21 @@ class RadioRoundTrip:
         self.tmp = tempfile.gettempdir()
 
     def _wl_send(self, buf):                    # wireless uplink (source_arq)
-        path = os.path.join(self.tmp, "phylink_tx.bin"); open(path, "wb").write(buf)
+        # per process: two nodes on one host (two clients of one star) must not share it
+        path = os.path.join(self.tmp, f"phylink_tx_{os.getpid()}.bin")
+        if self.no_ack:
+            return noack_send(self.sdr, buf, path, self.noack_lead_s, tx_args=self.tx_args,
+                              rx_args=self.tx_args, tx_gain=self.tx_gain, **self.cfg)
+        open(path, "wb").write(buf)
         self.sdr.source_arq(tx_args=self.tx_args, rx_args=self.tx_args, tx_gain=self.tx_gain,
                             ack_host=self.ack_host, max_attempts=self.max_attempts,
                             payload_file=path, **self.cfg).run()
 
     def _wl_recv(self):                         # wireless uplink (sink_arq)
-        path = os.path.join(self.tmp, "phylink_rx.bin")
+        path = os.path.join(self.tmp, f"phylink_rx_{os.getpid()}.bin")
+        if self.no_ack:
+            return noack_recv(self.sdr, path, self.noack_guard_s, rx_args=self.rx_args,
+                              tx_args=self.rx_args, rx_gain=self.rx_gain, **self.cfg)
         if os.path.exists(path): os.remove(path)
         self.sdr.sink_arq(rx_args=self.rx_args, tx_args=self.rx_args, rx_gain=self.rx_gain,
                           out_file=path, **self.cfg).run()
@@ -904,9 +1009,12 @@ class RadioRoundTrip:
         return b
 
     def _tcp_connect(self, host, port):
-        """The downstream node binds its port only AFTER it decodes our burst, so retry."""
+        """The downstream node binds its port only AFTER it decodes our burst, so retry.
+        Without an ACK that can be much later: an incomplete message is only given up
+        on after the receiver's idle timeout, or its guard."""
         import time
-        for _ in range(50):
+        tries = 50 if not self.no_ack else int(self.noack_guard_s / 0.2) + 50
+        for _ in range(tries):
             try:
                 return self.socket.create_connection((host, port), timeout=2.0)
             except OSError:
@@ -968,6 +1076,178 @@ class RadioRoundTrip:
         if msg is not None: app.consume(msg)
         self._tcp_serve_once(self._pack(app, app.produce()))
         return True
+
+
+class RadioStar:
+    """N clients sending to ONE server receiver over the air, taking turns.
+
+    WHY. RadioRoundTrip is a two-node link: the server runs one sink_arq, which accepts
+    ONE ARQ acknowledgement socket, and answers one reply per step. With two clients both
+    transmitting at once, the second client's source_arq finds the ACK port taken, gives
+    up, and never gets on the air; and an FL server would average one model per step.
+
+    HOW. A TCP control socket per client, to the hub, carries the turn-taking and the
+    reply; the models themselves still go over the air:
+
+        client k:  produce() -> dial hub, "READY"  ->  wait for "GO"
+                   -> source_arq (model over the air)  ->  wait for the global model
+        hub:       wait for READY (or goodbye) from every live client, then for each one
+                   in turn: start sink_arq, send it GO, receive its model over the air
+                   -> consume(model) x N  ->  produce() once  ->  same reply to all N
+
+    Only one client is on the air at a time, so one receiver and one ACK port suffice.
+    The order is fixed (client index), and the hub knows who sent each model because it
+    granted the turn. A finished client says goodbye (empty frame) like TcpStar's."""
+
+    READY, GO = b"READY", b"GO"
+
+    def __init__(self, radio, role, hub_host="127.0.0.1", hub_port=5700, clients=1,
+                 node_id=0, bind_host="0.0.0.0", connect_timeout=180.0,
+                 round_timeout=3600.0, turn_lead_s=2.0):
+        import socket
+        self.socket = socket
+        self.radio = radio                      # a RadioRoundTrip: _wl_send / _wl_recv
+        self.role = "rx" if role in ("rx", "server", "hub") else "tx"
+        self.hub_host, self.hub_port = hub_host, int(hub_port)
+        self.clients, self.id = max(1, int(clients)), int(node_id)
+        self.connect_timeout, self.round_timeout = float(connect_timeout), float(round_timeout)
+        self.turn_lead_s = float(turn_lead_s)
+        self._live = set(range(self.clients))
+        self._said_done = False
+        self._srv = None
+        if self.role == "rx":
+            self._srv = socket.socket()
+            self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._srv.bind((bind_host, self.hub_port))
+            self._srv.listen(max(8, self.clients))
+            self._srv.settimeout(self.round_timeout)
+            print(f"[radio-star] hub on {bind_host}:{self.hub_port}: {self.clients} "
+                  f"client(s) take turns on the air, reply over TCP")
+        else:
+            print(f"[radio-star] client {self.id} -> hub {self.hub_host}:{self.hub_port}")
+
+    def __getattr__(self, name):
+        # everything about the RADIO (cfg, gains, args, bind_host...) is the wrapped
+        # RadioRoundTrip's; only the turn-taking lives here
+        radio = self.__dict__.get("radio")
+        if radio is None:
+            raise AttributeError(name)
+        return getattr(radio, name)
+
+    def _connect(self):
+        s = _dial(self.hub_host, self.hub_port, self.connect_timeout, "radio-star hub")
+        s.settimeout(None)                      # a turn can take minutes: block, no timeout
+        return s
+
+    def step(self, app):
+        if self.role == "tx":
+            x = app.produce()
+            s = self._connect()
+            try:
+                if x is None:
+                    _frame_send(s, b"", self.id)
+                    self._said_done = True
+                    return False
+                _frame_send(s, self.READY, self.id)
+                _, go = _frame_read(s)
+                if go != self.GO:
+                    raise ConnectionError(f"radio-star hub answered {go!r}, expected GO")
+                self.radio._wl_send(Codec.pack(app.spec.check(x)))
+                _, buf = _frame_read(s)
+                reply = _safe_unpack(buf, app.spec) if buf else None
+                if reply is not None:
+                    app.consume(reply)
+                app.on_result(reply is not None)
+            finally:
+                s.close()
+            return True
+
+        # ── hub: collect READY from every live client, then give each one a turn ──
+        import threading, time
+        ready = {}
+        while self._live and len(ready) < len(self._live):
+            try:
+                conn, _ = self._srv.accept()
+            except self.socket.timeout:
+                raise ConnectionError(f"no client contacted the radio-star hub within "
+                                      f"{self.round_timeout:.0f}s ({len(self._live)} expected)")
+            conn.settimeout(None)
+            try:
+                src, buf = _frame_read(conn)
+            except (ConnectionError, OSError):
+                conn.close()
+                continue
+            if not buf:
+                self._live.discard(src)
+                conn.close()
+                continue
+            ready[src] = conn
+        if not ready:
+            return False
+        got = []
+        self._round = getattr(self, "_round", 0) + 1
+        for src in sorted(ready):
+            conn, box = ready[src], {}
+
+            def _rx():
+                try:
+                    box["buf"] = self.radio._wl_recv()
+                except Exception as e:          # report, and let the round go on
+                    box["err"] = e
+            t = threading.Thread(target=_rx, daemon=True)
+            t.start()
+            time.sleep(self.turn_lead_s)        # the sink opens its radio and ACK port
+            _csi_window(None)                   # average this client's turn on its own
+            print(f"[radio-star] turn: client {src} on the air")
+            try:
+                _frame_send(conn, self.GO, 0)
+            except OSError:
+                print(f"[radio-star] client {src} left before its turn")
+                continue
+            t_go = time.time()
+            t.join()
+            # uplink time of this client's model: GO -> last chunk received (includes the
+            # client opening its radio and every ARQ retry). Machine-readable for plots.
+            air = time.time() - t_go
+            print(f"[radio-star] AIRTIME round={self._round} client={src} "
+                  f"seconds={air:.2f} bytes={len(box.get('buf', b''))}")
+            # the user view's per-round channel state of this client's uplink
+            _csi_window(f"round {self._round} client {src} uplink", f"; on-air {air:.1f} s")
+            if "err" in box:
+                print(f"[radio-star] client {src}: receive failed: {box['err']}")
+                continue
+            got.append((src, box.get("buf", b"")))
+        for src, buf in got:
+            msg = _safe_unpack(buf, app.spec)
+            if msg is not None:
+                app.consume(msg)
+            else:
+                print(f"[radio-star] client {src}: model arrived incomplete, not used")
+        y = app.produce()
+        out = Codec.pack(app.spec.check(y)) if y is not None else b""
+        for conn in ready.values():
+            try:
+                _frame_send(conn, out, 0)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+        app.on_result(y is not None)
+        return True
+
+    def close(self):
+        if self.role == "tx" and not self._said_done:
+            try:
+                s = self.socket.create_connection((self.hub_host, self.hub_port), timeout=5.0)
+                try:
+                    _frame_send(s, b"", self.id)
+                    self._said_done = True
+                finally:
+                    s.close()
+            except OSError:
+                pass
+        if self._srv is not None:
+            self._srv.close()
 
 
 # ══════════════════════════════════════════════════════════════════════════════

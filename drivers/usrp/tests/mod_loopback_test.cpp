@@ -15,7 +15,7 @@ static int bit_diff(const std::vector<uint8_t>&a,const std::vector<uint8_t>&b){
 int main(){
     int fails=0;
     printf("--- absolute schemes: exact zero-noise loopback ---\n");
-    for(auto s:{"BPSK","QPSK","8-PSK","16-QAM","32-QAM","64-QAM","128-QAM","256-QAM","16APSK","32APSK"}){
+    for(auto s:{"BPSK","QPSK","8-PSK","16-QAM","32-QAM","64-QAM","128-QAM","256-QAM","512-QAM","1024-QAM","16APSK","32APSK"}){
         Modulator m(string_to_mod_type(s)); int bps=m.get_bits_per_symbol(), cs=m.get_constellation_size();
         bool ok=(cs==(1<<bps)); auto bits=rand_bits(64*bps,1234);
         std::vector<std::complex<float>> pre={{1.f,0.f}}; bool add=false;

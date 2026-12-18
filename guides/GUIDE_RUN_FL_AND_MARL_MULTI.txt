@@ -1,0 +1,310 @@
+HOW TO RUN FL AND MARL_MULTI FROM THE TERMINAL
+==============================================
+
+This guide covers two algorithms:
+
+- fl: a server and two clients. Each client sends its model to the server over the air, and the server sends the averaged model back over TCP.
+- marl_multi: two agents share one channel to one access point (AP), and each one learns when to transmit.
+
+Each part starts with a run that needs no radio, so you can check the software before touching hardware. The numbers are from the WINGS Lab N210 testbed, 2026-12-10.
+
+
+
+
+0. BEFORE YOU START
+===================
+
+1. Open a terminal on the testbed host and go to the platform folder:
+    cd /opt/unionlabs            # or your own clone of the repo
+2. Use the system Python for anything that imports torch. On this testbed the session venv's torch is a broken stub:
+    /usr/bin/python3 -c 'import torch; print(torch.__version__)'
+3. Find your radios and write down their IP addresses. N210 and X310 radios are opened by addr=<IP>. B210 radios are opened by serial=<SERIAL>.
+    uhd_find_devices
+   This guide uses these names:
+
+   | Name in this guide | Role |
+   | <SERVER_IP> | FL server, or marl AP (receives) |
+   | <C0_IP> | FL client 0, or marl agent 0 (transmits) |
+   | <C1_IP> | FL client 1, or marl agent 1 (transmits) |
+
+4. Every node must run the same build. The N210 fix (63-symbol preamble and --tx-lead-us 64) changed the waveform, so a node on an older build cannot talk to the others.
+
+
+
+
+PART A: FEDERATED LEARNING (FL)
+===============================
+
+
+A1. Radio-free check: everything over TCP
+-----------------------------------------
+
+    ./run.sh topology deploy/workspace/topologies/fl-star-tcp.jsonc --steps 3
+
+- Expect: lines like [fl] round 1: global test-acc=0.8..., then all nodes finished.
+- If this fails: fix it before trying radios. The problem is not in the RF path.
+
+
+A2. Choose the data split (optional)
+------------------------------------
+
+The split is set with environment variables on the same command line:
+
+| Variable | Values | Meaning |
+| FL_PARTITION | iid (default), label | label gives each client different digits (non-IID). |
+| FL_SHARDS | integer, default 2 | Label blocks per client. 1 gives the strongest skew: client 0 gets digits 0-4 and client 1 gets 4-9. |
+
+    FL_PARTITION=label FL_SHARDS=1 ./run.sh topology deploy/workspace/topologies/fl-star-tcp.jsonc --steps 3
+
+- Expect: each client prints NON-IID (1 label block(s) per client), digits ....
+- If it does not: the runner is loading another copy of the FL app. See Troubleshooting.
+
+
+A3. Write the over-the-air topology
+-----------------------------------
+
+Save this as fl-star-radio-n210.jsonc, for example in /tmp, and fill in the three IPs. Keep the file out of the repo, since it names your radios.
+
+    {
+      "schema": 1,
+      "name": "fl-star-radio-n210",
+      "algo": "fl",
+      "description": "FL star on N210s: two clients transmit to the server over the air; replies over TCP.",
+      "defaults": {
+        "channel": "usrp", "steps": 2, "scheme": "QPSK", "fec": "turbo",
+        "bytes_length": 1000, "max_attempts": 0, "quiet_phy": true,
+        "det_mult": 5.0, "sync_threshold": 15.0, "ack_wireless": false
+      },
+      "nodes": [
+        { "id": "srv", "role": "server", "host": "127.0.0.1",
+          "ports": { "net": 5700, "ack": 5599 },
+          "radio": { "device": "n210", "args": "addr=<SERVER_IP>",
+                     "rx": { "ant": "RX2", "subdev": "A:0", "gain": 25, "freq_mhz": 2430.0 } } },
+        { "id": "c0", "role": "client", "host": "127.0.0.1",
+          "radio": { "device": "n210", "args": "addr=<C0_IP>",
+                     "tx": { "ant": "TX/RX", "subdev": "A:0", "freq_mhz": 2430.0 } } },
+        { "id": "c1", "role": "client", "host": "127.0.0.1",
+          "radio": { "device": "n210", "args": "addr=<C1_IP>",
+                     "tx": { "ant": "TX/RX", "subdev": "A:0", "freq_mhz": 2430.0 } } }
+      ],
+      "links": [
+        { "from": "c0", "to": "srv", "medium": { "up": "wireless", "down": "tcp" } },
+        { "from": "c1", "to": "srv", "medium": { "up": "wireless", "down": "tcp" } }
+      ]
+    }
+
+Notes on the fields:
+
+- subdev: N210 needs "subdev": "A:0". The default A:A is the B210 name, and UHD rejects it on an N210.
+- B210 instead of N210: use "device": "b210", "args": "serial=<SERIAL>" and "subdev": "A:A".
+- Your own topology from prepare: ./prepare.sh writes a draft that already uses addr= for N210/X310. You only replace REPLACE_ME_SOURCE_IP.
+- Taking turns: two wireless clients into one server take turns on the air automatically. The server gives each client a GO in turn, so the single receiver and ACK port serve both.
+
+
+A4. Run 6 rounds over the air, non-IID
+--------------------------------------
+
+    FL_PARTITION=label FL_SHARDS=1 timeout 3600 \
+      ./run.sh topology /tmp/fl-star-radio-n210.jsonc --steps 6 > /tmp/fl6.log 2>&1 &
+
+A round takes about 2-3 minutes, so 6 rounds take about 16 minutes. 1000-byte chunks at 1 Msym/s give 204 chunks per client per round.
+
+
+A5. Watch it in a second terminal
+---------------------------------
+
+    # accuracy per round, and the end-of-run delivery summary
+    grep -a 'round .: global\|summary over\|finished' /tmp/fl6.log
+    
+    # on-air time of each client in each round (written by the server node)
+    L=$(grep -l AIRTIME $(ls -t ~/.unionlabs/logs/*.log) | head -1); grep -a AIRTIME "$L"
+    
+    # is it still running?
+    pgrep -af 'run.sh topology'
+
+- [radio-star] turn: client K on the air: shows which client is transmitting.
+- AIRTIME round=R client=K seconds=S: the time from the server's GO to the last chunk received. It includes radio start-up and ARQ retries.
+
+
+A6. Expected result (N210 testbed, 2026-12-10)
+----------------------------------------------
+
+| round | 1 | 2 | 3 | 4 | 5 | 6 |
+| global accuracy | 0.589 | 0.717 | 0.781 | 0.799 | 0.822 | 0.833 |
+| c0 on-air (s) | 72.6 | 60.6 | 81.6 | 93.7 | 74.2 | 80.1 |
+| c1 on-air (s) | 36.6 | 36.6 | 39.6 | 39.6 | 36.6 | 36.6 |
+
+- Both clients delivered 1224/1224 chunks.
+- Accuracy matches the TCP run of the same split, so the radio path delivers the model intact.
+
+
+A7. Stop a run
+--------------
+
+    pkill -f 'run.sh topology'; pkill -f run_algo.py; pkill -f sdr_system
+
+
+
+
+PART B: MARL_MULTI, 2 AGENTS AND 1 AP
+=====================================
+
+
+B0. What to expect
+------------------
+
+The reward is +1 for a delivered packet and -0.5 for a transmission with no ACK. When both agents always have packets queued, they settle into one agent transmitting all the time and the other almost never. Three things are required:
+
+- the throughput reward, --objective 1;
+- full queues, --pkt-int 1;
+- on radios, agents that decide in the same slot, --frame-align.
+
+
+B1. Radio-free, one process
+---------------------------
+
+    ./run.sh --algo marl_multi --role multi --agents 2 --steps 3000
+
+- What it shows: the shared-slot model at light load. Agents learn to back off, but neither takes over.
+- Last line: [channel] MAC ... P(transmit) per agent [...].
+
+
+B2. Radio-free, decentralized: one agent per terminal
+-----------------------------------------------------
+
+    cd deploy/workspace/algorithms/marl_multi
+
+Run each of these in its own terminal:
+
+    /usr/bin/python3 mock_medium.py --agents 2 --slots 2000                                      # terminal 1
+    /usr/bin/python3 agent_node.py --mock --id 0 --slots 2000 --objective 1 --pkt-int 1          # terminal 2
+    /usr/bin/python3 agent_node.py --mock --id 1 --slots 2000 --objective 1 --pkt-int 1          # terminal 3
+
+- During the run: every 50 slots each agent prints deliv= wasted= tx= P(tx|idle)=.
+- Expect: by about slot 900 one agent reaches P≈1.00 and the other P≈0.01.
+- Default settings: with --objective 0 --pkt-int 3 neither agent takes over.
+
+
+B3. Over the air: start each piece in its own terminal, in this order
+---------------------------------------------------------------------
+
+All commands run from deploy/workspace/algorithms/marl_multi.
+
+The settings are the same for every terminal. Each value must match where it appears in more than one command:
+
+- Rates: --rx-rate/--sample-rate 2e6 with --symbol-rate 1e6. These are exact on the N210's 100 MHz clock.
+- Frequency: --rx-freq/--tx-freq 2430e6 on every node.
+- Slots: --slot-ms 150 on the clock, the AP and both agents.
+- Decode grace: --decode-grace-ms 1000 on the AP and both agents.
+
+Terminal 1: the slot clock
+    /usr/bin/python3 slot_sync.py --agents 2 --slot-ms 150
+
+Terminal 2: the AP (receiver). Wait until it is up, about 10 s.
+    /usr/bin/python3 ap_multi.py --agents 2 --scheme QPSK \
+      --rx-args addr=<SERVER_IP> --rx-subdev A:0 --rx-ant RX2 \
+      --rx-freq 2430e6 --rx-rate 2e6 --symbol-rate 1e6 --rx-gain 25 \
+      --slot-host 127.0.0.1 --slot-ms 150 --decode-grace-ms 1000
+
+Terminal 3: agent 0
+    /usr/bin/python3 agent_node.py --id 0 --slots 1000 --scheme QPSK \
+      --tx-args addr=<C0_IP> --tx-subdev A:0 --tx-freq 2430e6 \
+      --sample-rate 2e6 --symbol-rate 1e6 --tx-gain 70 \
+      --objective 1 --pkt-int 1 --frame-align \
+      --ap-host 127.0.0.1 --slot-host 127.0.0.1 --slot-ms 150 --decode-grace-ms 1000 \
+      --out /tmp/marl/agent0.pt
+
+Terminal 4: agent 1. Start it about 8 s after agent 0, so the radios don't open at the same moment.
+    /usr/bin/python3 agent_node.py --id 1 --slots 1000 --scheme QPSK \
+      --tx-args addr=<C1_IP> --tx-subdev A:0 --tx-freq 2430e6 \
+      --sample-rate 2e6 --symbol-rate 1e6 --tx-gain 70 \
+      --objective 1 --pkt-int 1 --frame-align \
+      --ap-host 127.0.0.1 --slot-host 127.0.0.1 --slot-ms 150 --decode-grace-ms 1000 \
+      --out /tmp/marl/agent1.pt
+
+What the two new options do:
+
+- --decode-grace-ms 1000: a burst is decoded a few hundred ms after it is sent. With the grace, the AP judges each slot that much later, so a late decode still counts. Without it, about 79% of good bursts were counted as lost.
+- --frame-align: an agent waits about 1.2 s for each verdict. Without alignment the agents drift onto different slots and never compete, and both learn to transmit all the time. With it, both decide on the same tick every 10 slots (1.5 s), so 1000 decisions take about 25 minutes.
+
+
+B4. Watch it
+------------
+
+    # each agent's latest progress line
+    grep -a '^\[agent 0 ' agent0.log | grep -v 'burst sent' | tail -1
+
+That form is for when the agent's output goes to a log file, as in the B5 script. With the B3 commands, the same lines print in terminals 3 and 4.
+
+In the AP terminal:
+
+- ACK sent -> agent K: a delivered packet.
+- slot N COLLISION: both agents transmitted.
+- did NOT decode within the grace: a real loss.
+
+
+B5. The same thing as one script
+--------------------------------
+
+    cat > /tmp/marl_run.sh <<'EOF'
+    #!/bin/bash
+    # usage: AP=<SERVER_IP> A0=<C0_IP> A1=<C1_IP> bash /tmp/marl_run.sh 1000
+    N=${1:-1000}; D=/tmp/marl; mkdir -p $D; rm -f $D/*.log
+    cd /opt/unionlabs/deploy/workspace/algorithms/marl_multi
+    /usr/bin/python3 slot_sync.py --agents 2 --slot-ms 150 > $D/slot.log 2>&1 &
+    sleep 1
+    /usr/bin/python3 ap_multi.py --agents 2 --scheme QPSK --rx-args addr=$AP --rx-subdev A:0 --rx-ant RX2 \
+      --rx-freq 2430e6 --rx-rate 2e6 --symbol-rate 1e6 --rx-gain 25 \
+      --slot-host 127.0.0.1 --slot-ms 150 --decode-grace-ms 1000 > $D/ap.log 2>&1 &
+    sleep 10
+    for i in 0 1; do
+      A=$([ $i = 0 ] && echo $A0 || echo $A1)
+      timeout $((N*3+300)) /usr/bin/python3 agent_node.py --id $i --slots $N --scheme QPSK \
+        --tx-args addr=$A --tx-subdev A:0 --tx-freq 2430e6 --sample-rate 2e6 --symbol-rate 1e6 \
+        --tx-gain 70 --objective 1 --pkt-int 1 --frame-align \
+        --ap-host 127.0.0.1 --slot-host 127.0.0.1 --slot-ms 150 --decode-grace-ms 1000 \
+        --out $D/agent$i.pt > $D/agent$i.log 2>&1 &
+      sleep 8
+    done
+    wait %3 %4 2>/dev/null; sleep 2
+    pkill -f ap_multi.py; pkill -f slot_sync.py; pkill -f sdr_system
+    echo "=== done"; grep -ah 'done\.' $D/agent0.log $D/agent1.log
+    echo "AP: ACKs $(grep -ac 'ACK sent' $D/ap.log), collisions $(grep -ac COLLISION $D/ap.log), losses $(grep -ac 'did NOT' $D/ap.log)"
+    EOF
+    AP=<SERVER_IP> A0=<C0_IP> A1=<C1_IP> bash /tmp/marl_run.sh 1000 > /tmp/marl_run.out 2>&1 &
+
+Results go to /tmp/marl/*.log, and the summary to /tmp/marl_run.out.
+
+
+B6. Expected result (N210 testbed, 2026-12-10, 1000 frames)
+-----------------------------------------------------------
+
+| | final P(transmit) | delivered / sent |
+| agent 0 | 0.03 | 55 / 211 |
+| agent 1 | 1.00 | 634 / 846 |
+
+- AP totals: 689 ACKs, 143 collisions, 82 lone bursts that did not decode.
+- The split starts around decision 300 and is complete by about 600.
+- Which agent wins is random.
+
+
+B7. Stop a run
+--------------
+
+    pkill -f agent_node.py; pkill -f ap_multi.py; pkill -f slot_sync.py; pkill -f sdr_system
+
+
+
+
+TROUBLESHOOTING
+===============
+
+| Symptom | Cause / fix |
+| A:A is not a valid tx subdevice specification | N210/X310 needs "subdev": "A:0" (topology) or --tx-subdev A:0 / --rx-subdev A:0 (scripts). |
+| A radio fails to open when several start at once | Use addr=<IP>, not serial=, for N210/X310, and stagger the starts by a few seconds. |
+| Clients do not print NON-IID | The runner loads the FL app from the workspace copy, /workspace/experiments/algorithms/fl/app.py. Update that copy too. |
+| Sync is found but nothing decodes | Make sure every node runs the same build. An old build sends the old preamble. |
+| ImportError / torch errors | Run with /usr/bin/python3, not the session venv. |
+| Bursts sync but almost every one is "lost" (marl) | Add --decode-grace-ms 1000 to the AP and both agents. |
+| Both marl agents end near P=1 | The agents are not competing. Add --frame-align to both agents, with --objective 1 --pkt-int 1. |
+| could not connect ACK socket (fl) | Usually a previous run still holds the port. Run the A7 cleanup and start again. |

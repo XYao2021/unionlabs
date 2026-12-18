@@ -31,7 +31,7 @@ data  = pyphy.modulate(coded, "QPSK")
 
 data  = data * 0.6                              # <<< your op between modulate and RRC
 
-pre   = pyphy.preamble(5)                       # 31-symbol m-sequence
+pre   = pyphy.preamble(6)                       # 63-symbol m-sequence
 pkt   = np.concatenate([pre, data]).astype(np.complex64)
 wave  = pyphy.rrc_tx(pkt, sps=SPS, beta=BETA)   # pulse shape -> baseband waveform
 # --- hand `wave` to the radio here (built WITH_UHD):

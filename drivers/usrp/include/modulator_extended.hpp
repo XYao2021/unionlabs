@@ -215,6 +215,10 @@ inline ModulationType string_to_mod_type(const std::string& scheme) {
         scheme == "128-QAM") return ModulationType::QAM128;
     if (scheme == "256QAM"||
         scheme == "256-QAM") return ModulationType::QAM256;
+    if (scheme == "512QAM"||
+        scheme == "512-QAM") return ModulationType::QAM512;
+    if (scheme == "1024QAM"||
+        scheme == "1024-QAM") return ModulationType::QAM1024;
     // Differential
     if (scheme == "DBPSK")   return ModulationType::DBPSK;
     if (scheme == "DQPSK")   return ModulationType::DQPSK;

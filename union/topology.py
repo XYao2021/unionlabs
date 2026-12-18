@@ -634,6 +634,14 @@ def search_path():
 EXTS = (".json", ".jsonc")
 
 
+def _same_file_content(a, b):
+    try:
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            return fa.read() == fb.read()
+    except OSError:
+        return False
+
+
 def resolve(name):
     """A path, or a bare name looked up in the topology folders. Returns None if the
     string is not a file anywhere — the caller then reads it as ring/full/an edge list."""
@@ -720,7 +728,20 @@ def strip_comments(text):
     return "\n".join(out)
 
 
-def load(name):
+ACK_MODES = ("rf", "tcp", "none")
+
+
+def default_ack():
+    """UNION_ACK=rf|tcp|none sets --ack's default, the way UNION_VIEW sets --view's.
+    Unset (or not one of the three) = no override: the file decides."""
+    v = os.environ.get("UNION_ACK", "").strip().lower()
+    return v if v in ACK_MODES else None
+
+
+def load(name, ack=None):
+    """Read a topology file. `ack` (rf|tcp|none, from --ack or UNION_ACK) replaces the
+    file's own defaults.ack / ack_wireless BEFORE the file is built, so the override
+    goes through exactly the checks a value written in the file would."""
     path = resolve(name)
     if path is None:
         raise TopologyError(
@@ -732,14 +753,26 @@ def load(name):
         raw = json.loads(strip_comments(text))
     except ValueError as e:
         raise TopologyError(f"{path}: not valid JSON — {e}")
+    if ack is not None:
+        if ack not in ACK_MODES:
+            raise TopologyError(f"--ack must be one of {', '.join(ACK_MODES)}, not {ack!r}")
+        d = raw.get("defaults")
+        d = d if isinstance(d, dict) else {}
+        aw = d.pop("ack_wireless", None)
+        was = d.get("ack") or ({True: "rf", False: "tcp"}.get(aw) if isinstance(aw, bool) else None)
+        d["ack"] = ack
+        raw["defaults"] = d
+        if was and was != ack:
+            print(f"[topology] ack is {ack!r} from --ack / UNION_ACK; the file says "
+                  f"{was!r}.", file=sys.stderr)
     return Topology(raw, path=path)
 
 
-def load_if_file(name):
+def load_if_file(name, ack=None):
     """-> Topology, or None when --topology names a built-in graph / an edge list."""
     if not looks_like_file(name):
         return None
-    return load(name)
+    return load(name, ack=ack)
 
 
 PLACEHOLDER = "REPLACE_ME"
@@ -826,6 +859,10 @@ if __name__ == "__main__":
                 print(f"      INVALID: {e}")
             print(f"      {winner}")
             for other in paths[1:]:
+                # an untouched seeded copy of the image's example is not a trap: the
+                # same bytes are read whichever one wins, so say nothing about it
+                if _same_file_content(winner, other):
+                    continue
                 shadowed += 1
                 print(f"      (also at {other} — SHADOWED, not read)")
         if shadowed:

@@ -15,7 +15,7 @@ quoted. **Flags** (Type = _flag_) take no value on the command line (just
 
 The **Default** column is the value used when you omit the option: flags default to `false`; `(empty)` means an empty/unset string (e.g. auto-pick the device, or use the built-in message); `_(alias)_` marks an option that inherits its primary option's default.
 
-> Auto-generated from `sdr_system --help` — always lists every current option (**114** total). Do not edit by hand.
+> Auto-generated from `sdr_system --help` — always lists every current option (**117** total). Do not edit by hand.
 
 ## Mode, message & transmission
 
@@ -49,7 +49,7 @@ The **Default** column is the value used when you omit the option: flags default
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `--preamble` | value | `m-sequence` | Preamble type: m-sequence or zadoff |
-| `--m` | value | `5` | m-sequence order (length = 2^m-1) |
+| `--m` | value | `6` | m-sequence order (length = 2^m-1). Default 6 (63 symbols): on N210 links a 31-symbol preamble (m=5) failed to acquire. MUST match on TX and RX. |
 | `--add_preamble` | value | `1` | Prepend preamble to each packet |
 | `--U` | value | `2` | TX pulse-shaper upsampling factor (wire sps = U/D) |
 | `--D` | value | `1` | TX pulse-shaper downsampling factor (wire sps = U/D) |
@@ -74,6 +74,7 @@ The **Default** column is the value used when you omit the option: flags default
 | `--tx-subdev` | value | `A:A` | TX subdev spec |
 | `--tx-dc-i` | value | `0` | Manual TX LO-leakage null, I component (normalized [-1,1]). Tune with --tx-dc-q to minimize the RX DC spike on a direct cable (dense QAM). |
 | `--tx-dc-q` | value | `0` | Manual TX LO-leakage null, Q component (normalized [-1,1]). |
+| `--tx-lead-us` | value | `64` | Silent lead-in (microseconds of zero samples) sent before every burst so the transmit front end settles before the guard and preamble. N210 SBX/CBX front ends pull the frequency for ~40 us at each burst start. 0 = none (previous behaviour). |
 | `--tx-spb` | value | `0` | Samples per send() call in the transmit loop (0 = the device's get_max_num_samps()). Diagnostic: if a defect sits at a fixed offset inside every burst, changing this moves it when a chunk boundary is responsible, and leaves it put when one is not. |
 | `--tx-scale` | value | `1` | TX digital back-off for the single-carrier waveform, multiplied into every sample before the DAC (1.0 = unchanged). fc32 full scale is 1.0, so if [TX VALIDATE] reports a peak above that the DAC is clipping — which distorts the payload while the preamble still correlates. Try 0.7, then lower. |
 
@@ -132,8 +133,9 @@ The **Default** column is the value used when you omit the option: flags default
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `--timing_loop_bw` | value | `0.0149999997` | Gardner TED loop bandwidth BnT |
-| `--timing_damping` | value | `0.707000017` | Gardner TED damping factor |
+| `--timing` | value | `interp` | Symbol-timing recovery after ACQ: integer \| interp \| gardner \| oerder. integer = legacy whole-sample ACQ choice (up to +-1/2 sample error: T/4 at 2 sps, which breaks 16-QAM+). interp = preamble-correlation fractional estimate + windowed-sinc interpolation (default; data-aided, no loop). gardner = interp start + Gardner TED loop that tracks sample-clock drift over long bursts (see --timing_loop_bw). oerder = Oerder-Meyr square-law estimate over the whole burst (non-data-aided). RX-side only. |
+| `--timing_loop_bw` | value | `0.00200000009` | Gardner loop noise bandwidth BnT (--timing gardner only). Larger follows faster drift but adds jitter on dense QAM. |
+| `--timing_damping` | value | `0.707000017` | Gardner loop damping factor (--timing gardner only) |
 | `--phase_loop_bw` | value | `0.0199999996` | Phase PLL loop bandwidth |
 | `--phase_damping` | value | `0.707000017` | Phase PLL damping factor |
 
@@ -141,10 +143,11 @@ The **Default** column is the value used when you omit the option: flags default
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `--eq_taps` | value | `11` | Number of equaliser taps |
-| `--eq_mu` | value | `0.300000012` | Equalizer NLMS step (used for DD tracking / real-preamble training) |
-| `--eq_dd` | value | `0` | Equalizer decision-directed tracking after training (default off: the LS-trained eq is exact frozen; DD can diverge on noisy dense QAM) |
-| `--eq_type` | value | `None` | Equaliser type: LMS / RLS / DFE / None. Default None: on a clean cabled link no equaliser is needed, and the LMS loop currently DIVERGES on the real signal (decision-directed error grows and destroys the symbols) — verified on hardware, where None decodes the message and LMS produces garbage. Leave None until the LMS/RLS/DFE update is debugged. |
+| `--eq_type` | value | `None` | Channel equaliser, trained per burst on the known preamble (no blind convergence): none \| ls \| lms \| dfe. ls = linear FIR, least-squares trained then frozen (safe for every scheme; removes static ISI from filters, residual timing and short multipath). lms = ls + decision-directed NLMS tracking (--eq_mu). dfe = ls feed-forward + decision-feedback taps (--eq_fb_taps) for strong post-cursor echoes. The decision delay is chosen per burst. (RLS is retired and maps to ls.) RX-side only. |
+| `--eq_taps` | value | `11` | Equaliser feed-forward taps (made odd). The 63-symbol preamble trains up to ~25 taps; more taps = more noise enhancement on clean links. |
+| `--eq_fb_taps` | value | `3` | DFE feedback taps (--eq_type dfe) |
+| `--eq_mu` | value | `0.00999999978` | NLMS step for --eq_type lms, or dfe with --eq_dd. Keep <= 0.02 on dense QAM. |
+| `--eq_dd` | value | `0` | dfe only: also adapt the DFE by decision-directed NLMS over the data (lms always adapts; ls never does). |
 
 ## Visualization
 

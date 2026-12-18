@@ -275,6 +275,13 @@ private:
                     if ((int)raw.size() >= coded) raw.resize(coded);
                     raw = fec_decode_block(raw, info_len);
                 }
+            } else {
+                // No FEC: drop the symbol padding. When the frame's bit count is
+                // not a multiple of bits/symbol, the last symbol carries up to
+                // bps-1 pad bits; from 9 bits/symbol (512-QAM) up that can be a
+                // whole byte, which decode_packet_bits would read as payload.
+                int info_len = 16 + (int)payload_bytes_ * 8 + 16;
+                if ((int)raw.size() > info_len) raw.resize(info_len);
             }
             auto [idx, tot, payload, crc_ok] = decode_packet_bits(raw);
 

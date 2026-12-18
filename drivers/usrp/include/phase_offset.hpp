@@ -507,6 +507,34 @@ public:
         // ── Step 2: bulk rotation ────────────────────────────
         auto rotated = rotate_block(syms, -phi_est);
 
+        // ── Step 2b: gain normalisation from the preamble ────
+        // The demodulator decides against a UNIT-average-energy constellation,
+        // but nothing upstream scales the burst to it (the AGC levels the raw
+        // capture, then the matched filter and the guard/noise around the burst
+        // change the scale). Phase-only schemes (BPSK/QPSK/PSK) don't care;
+        // every QAM from 16 up does: its inner/outer decision boundaries sit at
+        // fixed amplitudes, so a burst arriving ~3x too large decodes to garbage
+        // at any SNR, and the decision-directed tracker below is misled too.
+        // The preamble is known and is sent at the same unit power as the data,
+        // so the LS channel gain |sum r*conj(p)| / sum |p|^2 rescales the burst.
+        if (method_ == EstimationMethod::PREAMBLE && !preamble_.empty()) {
+            const int N = std::min({preamble_len_, static_cast<int>(syms.size()),
+                                    static_cast<int>(preamble_.size())});
+            std::complex<float> acc(0.0f, 0.0f);
+            float pe = 0.0f;
+            for (int n = 0; n < N; ++n) {
+                acc += syms[n] * std::conj(preamble_[n]);
+                pe  += std::norm(preamble_[n]);
+            }
+            const float g = (pe > 0.0f) ? std::abs(acc) / pe : 0.0f;
+            if (g > 1e-6f) {
+                const float inv = 1.0f / g;
+                for (auto& r : rotated) r *= inv;
+            }
+            last_gain_est_ = g;
+            std::cout << "[PhaseOffsetCorrector] Gain normalisation: /" << g << "\n";
+        }
+
         // ── Step 3: optional PLL tracking ───────────────────
         if (use_tracker_) {
             // Track over the DATA symbols only. Two reasons the preamble must be
@@ -540,6 +568,7 @@ public:
     }
 
     float get_last_phase_estimate() const { return last_phase_est_; }
+    float get_last_gain_estimate()  const { return last_gain_est_; }
     PhaseTracker& tracker() { return tracker_; }
 
 private:
@@ -550,6 +579,7 @@ private:
     EstimationMethod                 method_;
     PhaseTracker                     tracker_;
     float                            last_phase_est_;
+    float                            last_gain_est_ = 1.0f;
 };
 
 

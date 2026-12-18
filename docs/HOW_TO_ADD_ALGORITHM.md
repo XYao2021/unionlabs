@@ -267,6 +267,10 @@ By default the terminal shows **only two things**: whatever **your code** prints
   `[SYNC]`, `[MODULATION]`, `[DEMODULATION]`, `[AGC]`, UHD… whatever the tag) and the
   Python PHY drivers' (`[PHY-FEAT]`). Platform lines stay in the log. `UNION_PHY_LOG=on`
   makes it the default.
+- `--ack none` (USRP) turns the ARQ off: each chunk is sent 3 times and never
+  acknowledged, so a message missing a chunk reaches your algorithm as nothing at all:
+  the receiving side's `consume()` is not called for that exchange. `--ack rf|tcp` chooses where the ACK
+  travels. `UNION_ACK=none` makes it the default; both ends must agree.
 - `--view full` prints everything here, as before (`UNION_VIEW=full` makes that the
   default). `--channel-report summary` keeps only the end-of-run summary; `off` drops
   both. Logs go to `~/.unionlabs/logs/` (`UNION_LOG_DIR` moves them).

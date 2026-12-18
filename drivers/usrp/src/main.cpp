@@ -219,8 +219,9 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
                      "generate a down-chirp instead of an up-chirp (default up)")
         ("preamble", po::value<std::string>(&preamble_type)->default_value("m-sequence"),
                      "Preamble type: m-sequence or zadoff")
-        ("m",        po::value<int>(&config.preamble_length)->default_value(5),
-                     "m-sequence order (length = 2^m-1)")
+        ("m",        po::value<int>(&config.preamble_length)->default_value(6),
+                     "m-sequence order (length = 2^m-1). Default 6 (63 symbols): on N210 "
+                     "links a 31-symbol preamble (m=5) failed to acquire. MUST match on TX and RX.")
         ("add_preamble", po::value<bool>(&config.add_preamble)->default_value(true),
                      "Prepend preamble to each packet")
 
@@ -421,6 +422,11 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
                      "preamble correlating but drifts the payload's symbol timing, so the "
                      "link syncs and then decodes garbage. Prefer a rate the device can "
                      "hit exactly (master_clock_rate / integer).")
+        ("tx-lead-us", po::value<double>(&config.tx_lead_us)->default_value(64.0),
+                     "Silent lead-in (microseconds of zero samples) sent before every "
+                     "burst so the transmit front end settles before the guard and "
+                     "preamble. N210 SBX/CBX front ends pull the frequency for ~40 us "
+                     "at each burst start. 0 = none (previous behaviour).")
         ("tx-spb", po::value<size_t>(&config.tx_spb)->default_value(0),
                      "Samples per send() call in the transmit loop (0 = the device's "
                      "get_max_num_samps()). Diagnostic: if a defect sits at a fixed "
@@ -447,13 +453,24 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
          po::value<int>(&config.sps)->default_value(2),
          "Samples per symbol (informational)")
 
-        // Timing recovery
+        // Timing recovery (timing_interp.hpp)
+        ("timing",
+         po::value<std::string>(&config.timing_mode)->default_value("interp"),
+         "Symbol-timing recovery after ACQ: integer | interp | gardner | oerder. "
+         "integer = legacy whole-sample ACQ choice (up to +-1/2 sample error: "
+         "T/4 at 2 sps, which breaks 16-QAM+). interp = preamble-correlation "
+         "fractional estimate + windowed-sinc interpolation (default; data-aided, "
+         "no loop). gardner = interp start + Gardner TED loop that tracks "
+         "sample-clock drift over long bursts (see --timing_loop_bw). oerder = "
+         "Oerder-Meyr square-law estimate over the whole burst (non-data-aided). "
+         "RX-side only.")
         ("timing_loop_bw",
-         po::value<float>(&config.timing_loop_bw)->default_value(0.015f),
-         "Gardner TED loop bandwidth BnT")
+         po::value<float>(&config.timing_loop_bw)->default_value(0.002f),
+         "Gardner loop noise bandwidth BnT (--timing gardner only). Larger "
+         "follows faster drift but adds jitter on dense QAM.")
         ("timing_damping",
          po::value<float>(&config.timing_damping)->default_value(0.707f),
-         "Gardner TED damping factor")
+         "Gardner loop damping factor (--timing gardner only)")
 
         // Carrier frequency offset
         ("cfo_prior_alpha",
@@ -469,24 +486,30 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
          po::value<float>(&config.phase_damping)->default_value(0.707f),
          "Phase PLL damping factor")
 
-        // Equaliser
-        ("eq_taps",
-         po::value<int>(&config.eq_taps)->default_value(11),
-         "Number of equaliser taps")
-        ("eq_mu",
-         po::value<float>(&config.eq_mu)->default_value(0.3f),
-         "Equalizer NLMS step (used for DD tracking / real-preamble training)")
-        ("eq_dd",
-         po::value<bool>(&config.eq_decision_directed)->default_value(false),
-         "Equalizer decision-directed tracking after training (default off: the "
-         "LS-trained eq is exact frozen; DD can diverge on noisy dense QAM)")
+        // Equaliser (preamble_eq.hpp)
         ("eq_type",
          po::value<std::string>(&config.eq_type)->default_value("None"),
-         "Equaliser type: LMS / RLS / DFE / None. Default None: on a clean cabled "
-         "link no equaliser is needed, and the LMS loop currently DIVERGES on the "
-         "real signal (decision-directed error grows and destroys the symbols) — "
-         "verified on hardware, where None decodes the message and LMS produces "
-         "garbage. Leave None until the LMS/RLS/DFE update is debugged.");
+         "Channel equaliser, trained per burst on the known preamble (no blind "
+         "convergence): none | ls | lms | dfe. ls = linear FIR, least-squares "
+         "trained then frozen (safe for every scheme; removes static ISI from "
+         "filters, residual timing and short multipath). lms = ls + decision-"
+         "directed NLMS tracking (--eq_mu). dfe = ls feed-forward + decision-"
+         "feedback taps (--eq_fb_taps) for strong post-cursor echoes. The decision "
+         "delay is chosen per burst. (RLS is retired and maps to ls.) RX-side only.")
+        ("eq_taps",
+         po::value<int>(&config.eq_taps)->default_value(11),
+         "Equaliser feed-forward taps (made odd). The 63-symbol preamble trains "
+         "up to ~25 taps; more taps = more noise enhancement on clean links.")
+        ("eq_fb_taps",
+         po::value<int>(&config.eq_fb_taps)->default_value(3),
+         "DFE feedback taps (--eq_type dfe)")
+        ("eq_mu",
+         po::value<float>(&config.eq_mu)->default_value(0.01f),
+         "NLMS step for --eq_type lms, or dfe with --eq_dd. Keep <= 0.02 on dense QAM.")
+        ("eq_dd",
+         po::value<bool>(&config.eq_decision_directed)->default_value(false),
+         "dfe only: also adapt the DFE by decision-directed NLMS over the data "
+         "(lms always adapts; ls never does).");
 
     po::variables_map vm;
     // Command line first — boost keeps the FIRST stored value for each option, so
@@ -1373,6 +1396,9 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
                     int coded    = fec_encoded_len(info_len);
                     if ((int)raw.size() >= coded) raw.resize(coded);
                     raw = fec_decode_block(raw, info_len);
+                } else {   // no FEC: drop symbol padding (>= 1 byte from 512-QAM up)
+                    int info_len = 16 + (int)bytes_length * 8 + 16;
+                    if ((int)raw.size() > info_len) raw.resize(info_len);
                 }
                 auto [idx, tot, payload, crc_ok] = decode_packet_bits(raw);
                 // Accept ONLY error-free frames: CRC must pass, and the header
@@ -1415,7 +1441,7 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
                     for (unsigned char c : payload)
                         prev += (c >= 0x20 && c < 0x7F) ? (char)c
                               : (c == '\n' ? '/' : '.');
-                    std::cout << "[RX] burst " << rx_bursts
+                    std::cout << "[RX] burst " << rx_bursts << " blk=" << rx.first
                               << " REJECTED: crc=" << (crc_ok ? "PASS" : "FAIL")
                               << " idx=" << (int)idx << " tot=" << (int)tot
                               << " demod_bits=" << rx.second.size()
@@ -1516,6 +1542,7 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
                 int have = 0; for (bool g : got) have += g ? 1 : 0;
                 std::cout << "[RX] chunk " << (int)idx + 1 << "/" << (int)tot
                           << (first ? "  [CRC OK, new]" : "  [CRC OK, dup]")
+                          << " burst=" << rx_bursts   // n-th [EVM] line = n-th burst
                           << "  (" << have << "/" << (int)tot << " verified)";
                 // Text is printed inline; random bytes aren't readable, so only
                 // the final hex summary is shown (below), not per-chunk garbage.

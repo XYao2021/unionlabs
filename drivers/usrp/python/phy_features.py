@@ -231,7 +231,7 @@ def iq_quality_features(x):
 
 
 # ── sync features: only meaningful on OUR OWN waveform ───────────────────────
-def sync_features(x, preamble_m=5, sps=2, scheme="QPSK"):
+def sync_features(x, preamble_m=6, sps=2, scheme="QPSK"):
     """Detection, correlation peak, timing offset and CFO — via the modem's own DSP
     (pyphy), so these are the same numbers the C++ receiver would compute.
 
@@ -271,7 +271,7 @@ def sync_features(x, preamble_m=5, sps=2, scheme="QPSK"):
     return out
 
 
-def evm_features(x, scheme="QPSK", preamble_m=5, sps=2):
+def evm_features(x, scheme="QPSK", preamble_m=6, sps=2):
     """RMS EVM (%) against the nearest ideal constellation point, and the SNR that
     EVM implies (SNR ≈ -20log10(EVM)). Needs OUR waveform and a successful ACQ, so
     it reports null with a `why` when the burst was not found."""

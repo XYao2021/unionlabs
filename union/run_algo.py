@@ -493,6 +493,7 @@ def build_link(a, transport):
         return pl.TcpStar(role=transport, hub_host=a.net_host, hub_port=a.net_port,
                           clients=n_clients, node_id=_hub_index(a))
     if kind == "lora" or link_kind == "lora":
+        _refuse_noack(a, "the LoRa link")
         sys.path.insert(0, os.path.join(REPO, "drivers", "lora", "python"))
         import lora_driver
         return lora_driver.LoRaLink(role=transport, node=(int(a.node) if a.node is not None else 0),
@@ -519,6 +520,14 @@ def build_link(a, transport):
         print(f"[run_algo] --role {transport} with no --channel: using the USRP link "
               f"(drivers/usrp). Add --channel lora for the LoRa link, or --link tcp to "
               f"run the same roles over TCP/IP with no radio.")
+    # SEVERAL WIRELESS CLIENTS INTO ONE RECEIVER: they take turns on the air (RadioStar).
+    # A plain RadioRoundTrip would let them all transmit at once into one sink_arq,
+    # which accepts a single ACK socket -- the second client never gets on the air.
+    star = (a.clients or 1) if transport == "rx" else (getattr(a, "star_clients", 1) or 1)
+    if transport in ("tx", "rx") and star > 1 and a.ack_transport != "none":
+        return pl.RadioStar(_radio_link(a, transport), role=transport,
+                            hub_host=a.net_host, hub_port=a.net_port, clients=star,
+                            node_id=_hub_index(a))
     return _radio_link(a, transport)
 
 
@@ -550,7 +559,7 @@ def _radio_link(a, transport):
                              tx_gain=a.tx_gain, rx_gain=a.rx_gain,
                              ack_transport=a.ack_transport, ack_timeout_ms=a.ack_timeout,
                              max_attempts=(50 if a.max_attempts is None else a.max_attempts),
-                             arq=a.arq)
+                             arq=a.arq, noack_lead_s=a.noack_lead)
 
 
 def device_args(spec):
@@ -1036,13 +1045,38 @@ def apply_phy_profile(ap, a):
               f"{' '.join(applied)}  — anything you typed still wins")
 
 
+def apply_ack(ap, a, topo):
+    """One switch for the acknowledgement: --ack (or UNION_ACK) > the topology's ack >
+    --ack-transport. rf and tcp are where the ARQ ACK travels; none turns the ARQ off
+    (union/phy_link.py NOACK_DEFAULTS)."""
+    mode = a.ack or (topo.ack_mode if topo is not None else None)
+    if not mode:
+        return
+    if a.ack and _typed(ap, a, "ack_transport") and a.ack_transport != a.ack:
+        print(f"[run_algo] NOTE: --ack {a.ack} replaces --ack-transport {a.ack_transport}")
+    elif not a.ack and _typed(ap, a, "ack_transport"):
+        return                              # typed beats the file
+    a.ack_transport = mode
+    if mode == "none":
+        print("[run_algo] ack none: no ARQ. Each chunk is sent "
+              f"{pl.NOACK_DEFAULTS['tx_reps']} times and never acknowledged; a message "
+              "missing a chunk is dropped for that exchange. Both ends must say --ack none.")
+
+
+def _refuse_noack(a, what):
+    if getattr(a, "ack_transport", None) == "none":
+        sys.exit(f"--ack none is not available for {what}: its stop-and-wait lives in "
+                 f"the LoRa driver's framing, which has no unacknowledged mode yet. "
+                 f"Use the USRP, or leave --ack at its default.")
+
+
 def apply_topology(ap, a):
     """Read the --topology file, if it names one, and fill this run's settings in.
 
     Returns the Topology (or None when --topology is ring / full / an edge list, which
     keeps every existing command working untouched)."""
     try:
-        topo = tp.load_if_file(a.topology)
+        topo = tp.load_if_file(a.topology, ack=a.ack)
     except tp.TopologyError as e:
         sys.exit(f"--topology: {e}")
     if topo is None:
@@ -1223,6 +1257,9 @@ def apply_topology(ap, a):
             nxt = out_links[0].b
             sources = [ln.a.id for ln in topo.links_of(nxt) if ln.b.id == nxt.id]
             a.hub_index = sources.index(nd.id) if nd.id in sources else 0
+            # how many wireless senders share that node's receiver: >1 means take turns
+            a.star_clients = sum(1 for ln in topo.links_of(nxt)
+                                 if ln.b.id == nxt.id and ln.up == "wireless")
 
         if in_links and out_links:
             # A RELAY: one hop in, one hop out, each on its own medium. Both wireless is
@@ -1285,7 +1322,11 @@ def apply_topology(ap, a):
         if nd.can_tx():
             _set(ap, a, "tx_args", args)
             _set(ap, a, "tx_ant", nd.side("tx", "ant"))
-            _set(ap, a, "tx_subdev", nd.side("tx", "subdev"))
+            # an N210/X310 board is A:0; RadioRoundTrip's own default (A:A) is the B210's,
+            # which UHD rejects on an N210 ("A:A is not a valid tx subdevice")
+            _set(ap, a, "tx_subdev", nd.side("tx", "subdev")
+                 or ("A:0" if nd.radio.get("device") in ("n210", "n200", "usrp2",
+                                                          "x310", "x300") else None))
             _set(ap, a, "tx_gain", nd.side("tx", "gain"))
         if nd.can_rx():
             _set(ap, a, "rx_args", args)
@@ -1378,6 +1419,9 @@ def print_plan(a, topo):
               # names a thing that does not exist and hides the thing that does
               ("ack", (("rf — no socket, returns on the rx carrier"
                         if getattr(a, "ack_transport", None) == "rf"
+                        else "none — no ARQ: each chunk sent "
+                             f"{pl.NOACK_DEFAULTS['tx_reps']}x, nothing acknowledged"
+                        if getattr(a, "ack_transport", None) == "none"
                         else f"{a.ack_host}:{a.ack_port}") if radio else None)),
               ("down", f"{a.down_host}:{a.down_port}" if a.down_host else None),
               ("clients", a.clients),
@@ -1534,6 +1578,17 @@ def build_parser():
                     help="USRP ACK path: tcp (a socket — no reverse RF needed) or rf (a "
                          "second RF path, RF B, which needs the reverse link and a "
                          "full-duplex box). The DATA always goes over RF either way.")
+    ap.add_argument("--ack", choices=tp.ACK_MODES, default=tp.default_ack(),
+                    help="the ARQ acknowledgement: rf (over the air, a second carrier), "
+                         "tcp (over a socket) or none (no ARQ: each chunk is sent "
+                         "several times and never acknowledged, so a lost one stays "
+                         "lost). Replaces the topology's ack / ack_wireless and "
+                         "--ack-transport. UNION_ACK=none makes none the default. Both "
+                         "ends must use the same one. USRP only.")
+    ap.add_argument("--noack-lead", type=float, default=6.0, metavar="S",
+                    help="--ack none, sender: wait this long before each transmission "
+                         "so the receiver's modem is up (default 6 s; nothing else "
+                         "tells the sender it is listening)")
     ap.add_argument("--ack-timeout", type=int, default=3000, metavar="MS",
                     help="USRP: how long the source waits for an ACK before resending "
                          "(default 3000 ms). LoRa derives its own from the airtime of a "
@@ -1670,6 +1725,7 @@ def main():
     apply_phy_profile(ap, a)
 
     topo = apply_topology(ap, a)
+    apply_ack(ap, a, topo)
 
     # A peer named with @ is resolved through the shared workspace before anything
     # tries to dial it, then we say how another machine reaches US.
@@ -1796,6 +1852,8 @@ def main():
         # the PHY the experimenter picked decides how peers exchange, unless overridden
         kind = CHANNEL_ALIASES.get(a.channel, a.channel)
         peer_link = a.peer_link or ("lora" if kind == "lora" else "tcp")
+        if peer_link == "lora":
+            _refuse_noack(a, "the LoRa peer link")
         try:
             dial_ports = [int(p) for p in a.peer_ports.split(",") if p.strip()] or None
             link = pl.PeerLink(node_id=a.node, n_nodes=a.agents, topology=a.topology,
@@ -1807,7 +1865,8 @@ def main():
                                extra_cfg=_usrp_extra(a),
                                lora_backend=a.lora_backend, lora_port=a.lora_port,
                                lora_sf=a.lora_sf, lora_cr=a.lora_cr, lora_bw=a.lora_bw,
-                               lora_power=a.lora_power, lora_snr_db=a.snr_db)
+                               lora_power=a.lora_power, lora_snr_db=a.snr_db,
+                               ack_transport=a.ack_transport, noack_lead_s=a.noack_lead)
         except ValueError as e:
             sys.exit(str(e))
         app = factory(algo_role, index=a.node, total=a.agents)

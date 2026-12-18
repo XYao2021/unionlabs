@@ -57,6 +57,9 @@ public:
             int coded    = fec_encoded_len(info_len);
             if ((int)raw.size() >= coded) raw.resize(coded);
             raw = fec_decode_block(raw, info_len);
+        } else {                             // no FEC: drop symbol padding (see ACQ)
+            int info_len = 16 + (int)ack_payload_bytes_ * 8 + 16;
+            if ((int)raw.size() > info_len) raw.resize(info_len);
         }
         auto [ridx, rtot, rpayload, rok] = decode_packet_bits(raw);
         if (!rok) return false;              // corrupted → not a valid ACK

@@ -24,6 +24,7 @@
 #include "phy_tap.hpp"
 #include "synchronization.hpp"
 #include "transceiver.hpp"
+#include "timing_interp.hpp"
 
 
 void TimeSync_thread(MutexFIFO<std::pair<size_t, std::vector<std::complex<float>>>>& detected_fifo,
@@ -32,6 +33,32 @@ void TimeSync_thread(MutexFIFO<std::pair<size_t, std::vector<std::complex<float>
                      size_t U, size_t D, int sps, std::atomic<bool>& stop_sign,
                      int Data_length, float threshold)
 {
+    TimeSync_thread_timed(detected_fifo, synced_fifo, preamble_sequence, U, D, sps,
+                          stop_sign, Data_length, threshold, "integer", 0.002f, 0.707f);
+}
+
+void TimeSync_thread_timed(MutexFIFO<std::pair<size_t, std::vector<std::complex<float>>>>& detected_fifo,
+                     MutexFIFO<std::pair<size_t, std::vector<std::complex<float>>>>& synced_fifo,
+                     std::vector<std::complex<float>>& preamble_sequence,
+                     size_t U, size_t D, int sps, std::atomic<bool>& stop_sign,
+                     int Data_length, float threshold,
+                     const std::string& timing_mode,
+                     float timing_loop_bw, float timing_damping)
+{
+    // Fractional timing recovery (see timing_interp.hpp). ACQ still finds the
+    // packet and the best whole sample; the mode then refines the sampling instant.
+    timing::Mode tmode = timing::Mode::Integer;
+    if (!timing::parse_mode(timing_mode, tmode)) {
+        std::cerr << "[TIMING] unknown --timing '" << timing_mode
+                  << "' (use integer | interp | gardner | oerder); using integer\n";
+        tmode = timing::Mode::Integer;
+    }
+    std::cout << "[TIMING] mode=" << timing::mode_name(tmode) << "  sps=" << sps;
+    if (tmode == timing::Mode::Gardner)
+        std::cout << "  loop_bw=" << timing_loop_bw << "  damping=" << timing_damping;
+    std::cout << "\n";
+    const int total_syms = static_cast<int>(preamble_sequence.size()) + Data_length;
+
     size_t processed_blocks = 0;
     std::pair<size_t, std::vector<std::complex<float>>> detected_message;
 
@@ -64,6 +91,18 @@ void TimeSync_thread(MutexFIFO<std::pair<size_t, std::vector<std::complex<float>
             // the downstream data-aided CFO, phase-offset and channel-equalizer
             // stages can key off it. The preamble is stripped just before
             // demodulation (in channel_eq_thread / the no-EQ passthrough).
+            if (tmode != timing::Mode::Integer) {
+                auto tr = timing::recover(detected_message.second, preamble_sequence, sps,
+                                          result.tau_opt, total_syms, tmode,
+                                          timing_loop_bw, timing_damping);
+                std::cout << "[TIMING] block=" << detected_message.first
+                          << " tau=" << result.tau_opt << " t0=" << tr.t0
+                          << " frac=" << (tr.t0 - result.tau_opt);
+                if (tmode == timing::Mode::Gardner) std::cout << " drift=" << tr.drift;
+                std::cout << " syms=" << tr.syms.size() << "\n";
+                if (tr.syms.size() == result.AlignedStats.size() || tr.syms.size() >= (size_t)total_syms)
+                    result.AlignedStats = std::move(tr.syms);
+            }
             synced_fifo.push({detected_message.first, result.AlignedStats});
             phytap::write("sync", detected_message.first, result.AlignedStats);
             processed_blocks++;

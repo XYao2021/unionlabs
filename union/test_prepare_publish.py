@@ -192,7 +192,7 @@ def main():
         # BOTH directions on BOTH nodes, with their own gain: with a wireless ACK
         # every node transmits and receives, so one `gain` per node cannot express it
         check("source has both directions", sorted(src["radio"].keys()),
-              ["device", "rx", "serial", "tx"])
+              ["addr", "device", "rx", "tx"])
         check("sink has both directions",
               sorted(k for k in snk["radio"] if k in ("tx", "rx")), ["rx", "tx"])
         # The second RF path is the second ANTENNA PORT, not a second daughterboard:
@@ -212,6 +212,9 @@ def main():
         bsrc = [n for n in db["nodes"] if n["id"] == "src"][0]
         check("a B210 splits across its two channels",
               bsrc["radio"]["rx"]["subdev"], "A:B")
+        # a B210 is on USB: no address, so its blank stays a serial
+        check("a B210 source is named by serial",
+              bsrc["radio"].get("serial"), "REPLACE_ME_SOURCE_ID")
 
         # the one switch that chooses how the reply travels
         check("ack_wireless is offered, defaulting to TCP",
@@ -238,8 +241,11 @@ def main():
         check("the header is comments, so the body is plain JSON",
               header.lstrip().startswith("//"), True)
         # ONLY the far end is left to a person
+        # an N210 (networked) source is opened by IP address, so that is the blank
         check("the transmitter is the one placeholder",
-              src["radio"].get("serial"), "REPLACE_ME_SOURCE_ID")
+              src["radio"].get("addr"), "REPLACE_ME_SOURCE_IP")
+        check("...and the blank says where to find the address",
+              "THE BLANK: the source radio's IP" in open(dpath).read(), True)
         # ...and it is the ONLY one: count placeholder FIELDS, not prose mentions, since
         # the note and description both name it on purpose so a reader knows what to fix
         def placeholders(obj, path=""):
@@ -257,7 +263,7 @@ def main():
         # when both radios share a machine, so the header explains when to add one
         # rather than the body carrying a blank that is usually correct to delete.
         check("the far radio is the ONLY blank in the file",
-              sorted(set(placeholders(draft))), [".nodes.radio.serial"])
+              sorted(set(placeholders(draft))), [".nodes.radio.addr"])
         # THE HOST IS WRITTEN OUT, with the value that works, rather than omitted.
         # Leaving it to a default made it invisible, and a field you cannot see is a
         # field you do not know you can change -- while leaving it as a BLANK asked
@@ -310,7 +316,7 @@ def main():
         ready = os.path.join(d, "ready.json")
         with open(ready, "w") as fh:
             fh.write(json.dumps(draft)
-                     .replace("REPLACE_ME_SOURCE_ID", "F5B2C30")
+                     .replace("REPLACE_ME_SOURCE_IP", "192.168.0.2")
                      .replace('"REPLACE_ME_WITH_FREQ_OPTION"', "2422.5")
                      .replace('"REPLACE_ME_WITH_ACK_FREQ_OPTION"', "2440.5")
                      .replace('"FILL_SINK_IP_HERE"', '"10.0.0.40"')
@@ -329,7 +335,7 @@ def main():
         # ONE blank, named: everything else came from the survey
         check("the draft is a draft for exactly one reason",
               tp.placeholders(tp.load(dpath)),
-              ["node src: radio.args = serial=REPLACE_ME_SOURCE_ID"])
+              ["node src: radio.args = addr=REPLACE_ME_SOURCE_IP"])
         # SCOPED: the sink never has to know the source's serial. That radio is on
         # another machine, and asking for it here stops anyone bringing a link up one
         # end at a time -- start the receiver, watch it listen, then start the sender.
@@ -358,11 +364,14 @@ def main():
             dp2 = prepare_phy.publish_topology_draft(byaddr, d, "2026-10-08_01-00-00")
             hdr2, da = read_draft(dp2)
             sa = [n for n in da["nodes"] if n["id"] == "snk"][0]
-            check("an addressed radio is recorded by serial",
-                  sa["radio"].get("serial"), "F5B2C30")
-            check("...and the address is not kept as a second name",
-                  "addr" in sa["radio"], False)
-            check("...the file is named by serial too",
+            # N210/X310 are OPENED by address (serial= broadcasts, and was flaky with
+            # several radios on one host); the serial names the file and is noted
+            check("a networked radio is opened by address",
+                  sa["radio"].get("addr"), "192.168.40.2")
+            check("...not by serial as well", "serial" in sa["radio"], False)
+            check("...with its serial noted beside the address",
+                  "serial F5B2C30, opened by IP address" in open(dp2).read(), True)
+            check("...the file is named by serial",
                   os.path.basename(dp2), "draft-F5B2C30-2026-10-08_01-00-00.jsonc")
             check("...and the header says where the serial came from",
                   "resolved from 192.168.40.2" in hdr2, True)
@@ -377,6 +386,17 @@ def main():
         check("no radio answering -> keep the address",
               sa3["radio"].get("addr"), "192.168.40.2")
         check("...and do not fake a serial", "serial" in sa3["radio"], False)
+
+        # surveyed by SERIAL, an N210 still gets its address from UHD when it answers
+        os.environ["PATH"] = fake + os.pathsep + _saved_path
+        try:
+            _, da4 = read_draft(prepare_phy.publish_topology_draft(
+                full, d, "2026-10-08_05-00-00"))
+        finally:
+            os.environ["PATH"] = _saved_path
+        sa4 = [n for n in da4["nodes"] if n["id"] == "snk"][0]
+        check("an N210 surveyed by serial is opened by its address",
+              sa4["radio"].get("addr"), "192.168.40.2")
 
         # ── regenerating the draft from a survey already on disk ────────────
         # The draft is written at the end of a sweep. Anyone whose code predated it,

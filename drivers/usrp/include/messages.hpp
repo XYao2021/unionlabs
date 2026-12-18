@@ -48,8 +48,11 @@ inline std::vector<std::complex<float>> generate_msequence_preamble(int m)
         int bit = state & 1;
         seq.push_back(std::complex<float>(bit ? 1.0f : -1.0f, 0.0f));
 
-        // Fibonacci LFSR
-        int feedback_bit = __builtin_popcount(state & feedback) & 1;
+        // Fibonacci LFSR. The tap mask must include bit 0 (the output bit):
+        // with the table value alone, state=1 gives feedback 0, the register
+        // locks at 0 and the "m-sequence" becomes +1 then all -1.
+        int taps         = ((feedback << 1) | 1) & len;
+        int feedback_bit = __builtin_popcount(state & taps) & 1;
         state = ((state >> 1) | (feedback_bit << (m - 1)));
     }
     std::cout << "[Preamble] M-sequence length " << m

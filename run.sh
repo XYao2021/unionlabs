@@ -31,6 +31,12 @@
 # Your algorithm's own output is always shown.
 # union/console.py is that layer; docs/HOW_TO_ADD_ALGORITHM.md "What you see".
 #
+# THE ACKNOWLEDGEMENT (--ack), USRP only. Algorithm runs and ./run.sh radio --topology:
+#   --ack rf | tcp                where the ARQ ACK travels (over the air / a socket)
+#   --ack none                    no ARQ: each chunk sent 3x, never acknowledged; a
+#                                 lost chunk stays lost (or UNION_ACK=none)
+# It replaces the topology's ack / ack_wireless. Both ends must use the same one.
+#
 # THE WIRING OF A WHOLE EXPERIMENT (--topology <file>). Instead of typing each node's
 # radio, ports and hosts on every machine, put them in ONE file that every node reads —
 # /workspace/experiments/topologies/<name>.json — and tell each node which one it is:

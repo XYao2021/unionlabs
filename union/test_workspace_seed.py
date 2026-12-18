@@ -61,10 +61,16 @@ def main():
         r = run(root)
         check("first seed exit 0", r.returncode, 0)
         check("a shipped template is seeded", os.path.exists(dst), True)
-        # ...and the two folders the account owns start EMPTY but for their README
-        for d in ("topologies", "searching"):
-            check(f"{d}/ starts with only its README",
-                  sorted(os.listdir(os.path.join(root, d))), ["README.md"])
+        # ...searching/ holds this account's surveys, so it starts EMPTY but for README
+        check("searching/ starts with only its README",
+              sorted(os.listdir(os.path.join(root, "searching"))), ["README.md"])
+        # ...topologies/ starts with the TEMPLATE and every shipped example
+        shipped = sorted(f for f in os.listdir(os.path.join(REPO, "deploy", "workspace",
+                                                            "topologies"))
+                         if f.endswith((".json", ".jsonc", "README.md")))
+        check("topologies/ starts with TEMPLATE, the examples and README",
+              sorted(os.listdir(os.path.join(root, "topologies"))), shipped)
+        check("the TEMPLATE is among them", "TEMPLATE.jsonc" in shipped, True)
         check("manifest written", os.path.exists(os.path.join(root, ".seed-manifest")), True)
         repo_marker = marker(os.path.join(REPO, "deploy", "workspace", SEEDED))
 

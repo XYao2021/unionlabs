@@ -267,8 +267,11 @@ OFDM needs per-symbol CPE tracking (§3.2). The recovery order is:
 **frame sync → timing → CFO → phase**.
 
 ### 5.1 Preamble (the known reference all estimators key off)
-`--preamble m-sequence` (default) or `--preamble zadoff`; `--m 5` sets the m-sequence order
-(length `L = 2^m − 1 = 31`).
+`--preamble m-sequence` (default) or `--preamble zadoff`; `--m 6` (default) sets the m-sequence order
+(length `L = 2^m − 1 = 63`). `--m 5` (31 symbols) was the old default; it failed to acquire on N210
+links, where the transmit front end pulls the frequency for ~40 µs at each burst start. Every burst
+also starts with `--tx-lead-us` (default 64) microseconds of silence so that settling happens before
+the guard and preamble. Both values change the waveform, so they must match on every node.
 
 A good preamble $p$ has a **thumbtack autocorrelation**
 $\sum_n p[n]\,p^{*}[n+k] \approx E\,\delta[k]$ (large at zero lag, near-zero elsewhere) so the

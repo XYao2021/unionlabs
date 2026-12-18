@@ -156,6 +156,14 @@ def channel_line(phy, n, info):
     elif phy == "radio":                               # the real USRP, two processes
         if info.get("chunk"):
             out.append(f"chunk {info['chunk']}/{info.get('total', '?')}")
+        if _num(info.get("snr_est_db")):               # decision-directed, from the EVM
+            out.append(f"SNR {info['snr_est_db']:.1f} dB")
+        if _num(info.get("evm_pct")):
+            out.append(f"EVM {info['evm_pct']:.1f}%")
+        if _num(info.get("cfo_hz")):
+            out.append(f"CFO {info['cfo_hz']:+.0f} Hz")
+        if _num(info.get("peak")):
+            out.append(f"peak {info['peak']:.0f}")
         if _num(info.get("preamble_snr_db")):
             out.append(f"preamble SNR {info['preamble_snr_db']:.1f} dB")
         if info.get("attempts"):
@@ -181,6 +189,14 @@ RE_TX = re.compile(r"\[SOURCE\] TX chunk (\d+)/(\d+)")
 RE_ACK = re.compile(r"\[SOURCE\] ACK received for chunk (\d+)\s+\(attempt (\d+)\)")
 RE_GAVE_UP = re.compile(r"\[SOURCE\] GAVE UP on chunk (\d+) after (\d+) attempts")
 RE_RX_SUM = re.compile(r"\[RX\] bursts=(\d+)\s+CRC-pass=(\d+)\s+CRC-fail\(dropped\)=(\d+)")
+# The receiver's per-burst channel state. Printed for EVERY burst it demodulates, in this
+# order: peak, CFO, EVM; then a [SINK] line only if the burst passed CRC. So an [EVM]
+# with no [SINK] before the next [EVM] is a burst that arrived but did not decode.
+RE_PEAK = re.compile(r"\[ACQ\]\s+Peak correlation = (-?[\d.]+(?:[eE][-+]?\d+)?)")
+RE_CFO = re.compile(r"\[CFOCorrector\] Estimated CFO = (-?[\d.]+(?:[eE][-+]?\d+)?) Hz")
+RE_EVM = re.compile(r"\[EVM\] block=\d+ scheme=\S+ evm=([\d.]+(?:[eE][-+]?\d+)?)% "
+                    r"snr_est=(-?[\d.]+(?:[eE][-+]?\d+)?)dB")
+RE_SINK_OK = re.compile(r"\[SINK\] Received chunk (\d+)/(\d+)\s.*\[CRC OK\]")
 SHOW_NATIVE = re.compile(r"\[ERROR\]|^\s*(Error|ERROR|Fatal|FATAL|terminate called)")
 
 # THE RAW LINK (./run.sh radio --topology): no algorithm runs, so the modem's own
@@ -236,8 +252,13 @@ class Console:
         self.lock = threading.Lock()
         self.n = 0
         self.by_phy = {}
-        self.stats = dict(ok=0, lost=0, snr=[], rssi=[], cqi=[], airtime_ms=0.0, retx=0)
-        self._radio = dict(snr=None, total=None)
+        self.stats = dict(ok=0, lost=0, snr=[], rssi=[], cqi=[], airtime_ms=0.0, retx=0,
+                          evm=[], cfo=[])
+        # snr/peak/cfo: the burst being acquired; pend: a demodulated burst (its EVM
+        # seen) whose CRC verdict is still to come
+        self._radio = dict(snr=None, total=None, peak=None, cfo=None, pend=None,
+                           sink=False)
+        self._win_reset()
         self._closed = False
         self._read_n = self._done_n = 0          # bytes the pump has read / finished
         self.log = open(log_path, "ab", buffering=0)
@@ -372,9 +393,36 @@ class Console:
                 if not shown:
                     self._term(t + "\n")
                 return
+        m = RE_PEAK.search(t)
+        if m:
+            self._radio["peak"] = float(m.group(1))
+            return
+        m = RE_CFO.search(t)
+        if m:
+            self._radio["cfo"] = float(m.group(1))
+            return
+        m = RE_EVM.search(t)
+        if m:
+            r = self._radio
+            if r["pend"] is not None and r["sink"]:   # the previous one never passed CRC
+                self.channel_state("radio", dict(crc_ok=False, **self._csi()))
+            r["pend"] = {k: v for k, v in (
+                ("evm_pct", float(m.group(1))), ("snr_est_db", float(m.group(2))),
+                ("cfo_hz", r["cfo"]), ("peak", r["peak"]), ("preamble_snr_db", r["snr"]))
+                if v is not None}
+            r.update(snr=None, peak=None, cfo=None)
+            return
+        m = RE_SINK_OK.search(t)
+        if m:
+            self._radio["sink"] = True
+            self.channel_state("radio", dict(
+                crc_ok=True, chunk=int(m.group(1)), total=int(m.group(2)), **self._csi()))
+            return
         m = RE_CSNR.search(t)
         if m:
-            self._radio["snr"] = float(m.group(1))
+            v = float(m.group(1))
+            # the brute-force acquisition does not compute it and prints a fixed 0
+            self._radio["snr"] = v if v != 0.0 else None
             return
         m = RE_TX.search(t)
         if m:
@@ -382,10 +430,10 @@ class Console:
             return
         m = RE_RX_OK.search(t)
         if m:
+            csi = self._csi()
             self.channel_state("radio", dict(
                 crc_ok=True, chunk=int(m.group(1)), total=int(m.group(2)),
-                dup=(m.group(3) == "dup"), preamble_snr_db=self._radio["snr"]))
-            self._radio["snr"] = None
+                dup=(m.group(3) == "dup"), **csi))
             return
         m = RE_ACK.search(t)
         if m:
@@ -403,6 +451,43 @@ class Console:
         if m and int(m.group(3)):
             self.stats["lost"] += int(m.group(3))        # bursts that failed CRC
 
+    def _csi(self):
+        """The receiver's channel state for the burst just decided, then cleared."""
+        r = self._radio
+        if r["pend"] is not None:
+            d, r["pend"] = r["pend"], None
+            return d
+        d = {k: v for k, v in (("cfo_hz", r["cfo"]), ("peak", r["peak"]),
+                               ("preamble_snr_db", r["snr"])) if v is not None}
+        r.update(snr=None, peak=None, cfo=None)
+        return d
+
+    def _win_reset(self):
+        self.win = dict(ok=0, lost=0, snr=[], evm=[], cfo=[])
+
+    def window_report(self, label, extra=""):
+        """Average channel state over the transfers since the last report (one client's
+        turn in one FL round, say), as one line. Shown unless --channel-report off."""
+        self._catch_up(1.0)                 # the modem's last lines of this window
+        r = self._radio
+        if r["pend"] is not None and r["sink"]:   # a last burst that never passed CRC
+            self.channel_state("radio", dict(crc_ok=False, **self._csi()))
+        with self.lock:
+            w = self.win
+            self._win_reset()
+        n = w["ok"] + w["lost"]
+        if self.report == "off" or not n:
+            return
+        out = [f"[channel] {label}: {n} bursts, {w['ok']} ok, {w['lost']} lost"]
+        if w["snr"]:
+            out.append(f"SNR mean {_mean(w['snr']):.1f} dB (min {min(w['snr']):.1f}, "
+                       f"max {max(w['snr']):.1f})")
+        if w["evm"]:
+            out.append(f"EVM mean {_mean(w['evm']):.1f}%")
+        if w["cfo"]:
+            out.append(f"CFO mean {_mean(w['cfo']):+.0f} Hz")
+        self.show("; ".join(out) + extra)
+
     # ── one transfer's channel state, from any PHY ──
     def channel_state(self, phy, info):
         info = info or {}
@@ -414,10 +499,17 @@ class Console:
             ok = bool(info.get("crc_ok", True))
             s["ok" if ok else "lost"] += 1
             snr = (info.get("snr_measured_db") if phy == "usrp"
-                   else info.get("preamble_snr_db") if phy == "radio"
+                   else info.get("snr_est_db", info.get("preamble_snr_db")) if phy == "radio"
                    else info.get("snr_db"))
+            w = self.win
+            w["ok" if ok else "lost"] += 1
             if _num(snr):
                 s["snr"].append(snr)
+                w["snr"].append(snr)
+            for k, key in (("evm", "evm_pct"), ("cfo", "cfo_hz")):
+                if _num(info.get(key)):
+                    s[k].append(info[key])
+                    w[k].append(info[key])
                 if phy == "usrp":
                     s["cqi"].append(cqi_from_snr(snr))
             if _num(info.get("rssi_dbm")):
@@ -440,6 +532,10 @@ class Console:
         if s["snr"]:
             out.append(f"SNR mean {_mean(s['snr']):.1f} dB "
                        f"(min {min(s['snr']):.1f}, max {max(s['snr']):.1f})")
+        if s["evm"]:
+            out.append(f"EVM mean {_mean(s['evm']):.1f}%")
+        if s["cfo"]:
+            out.append(f"CFO mean {_mean(s['cfo']):+.0f} Hz")
         if s["cqi"]:
             c = sorted(s["cqi"])
             out.append(f"CQI median {c[len(c) // 2]}")
@@ -570,6 +666,20 @@ def result(line):
     view already printed the platform's own line, so this adds nothing there."""
     if ACTIVE is not None:
         ACTIVE.show(line)
+
+
+def window(label, extra=""):
+    """Average channel state since the last call, as one line (e.g. per FL round)."""
+    if ACTIVE is not None:
+        ACTIVE.window_report(label, extra)
+
+
+def window_reset():
+    """Start a new averaging window (e.g. when a client's turn on the air begins)."""
+    if ACTIVE is not None:
+        ACTIVE._catch_up(0.5)
+        with ACTIVE.lock:
+            ACTIVE._win_reset()
 
 
 class _Watched:

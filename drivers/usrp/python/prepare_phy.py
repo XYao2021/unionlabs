@@ -410,6 +410,39 @@ def resolve_serial(args, timeout=20):
     return None
 
 
+def resolve_addr(args, timeout=20):
+    """-> the IP address of the radio reachable at `args`, or None (see resolve_serial).
+    A networked USRP (N210, X310) is opened by address in a draft: finding it by serial=
+    makes UHD broadcast on every interface and match replies, which on a host with many
+    radios intermittently found nothing when several opened at once (N210 testbed,
+    2026-12-09). addr= goes straight to the box."""
+    try:
+        p = subprocess.run(["uhd_find_devices", "--args", args],
+                           capture_output=True, text=True, timeout=timeout)
+    except Exception:
+        return None
+    for ln in (p.stdout + p.stderr).splitlines():
+        if ln.strip().startswith("addr:"):
+            got = ln.split(":", 1)[1].strip()
+            if got:
+                return got
+    return None
+
+
+# Devices on the network, addressed by IP in a draft. A B210 is on USB and has no
+# address, so it keeps its serial.
+NETWORKED = ("n210", "n200", "usrp2", "x310", "x300")
+
+
+def _draft_blank(path):
+    """The source blank a draft carries: an IP for N210/X310, a serial for a B210."""
+    try:
+        return ("REPLACE_ME_SOURCE_IP" if "REPLACE_ME_SOURCE_IP" in open(path).read()
+                else "REPLACE_ME_SOURCE_ID")
+    except OSError:
+        return "REPLACE_ME_SOURCE_ID"
+
+
 def publish_topology_draft(profile, d, stamp, force=False):
     """Write a ready-to-edit TOPOLOGY for the pair this radio is the RECEIVER of.
 
@@ -444,13 +477,29 @@ def publish_topology_draft(profile, d, stamp, force=False):
     id_key = "serial" if "serial=" in args else "addr"
     id_val = m.group(1) if m else "REPLACE_ME_SINK_ID"
     id_note = ""
+    surveyed_addr = id_val if id_key == "addr" else None
     if id_key == "addr":
-        # ask the radio what it is called, so the file does not depend on an address
-        # that means something different on the next box
+        # ask the radio what it is called: the FILE is named by serial, which means the
+        # same radio on every box
         got = resolve_serial(args)
         if got:
             id_key, id_note = "serial", f" (resolved from {id_val})"
             id_val = got
+    # HOW THE NODES OPEN THEIR RADIOS. A networked USRP (N210/X310) by IP address --
+    # serial= lookups broadcast and were flaky with several radios on one host -- and a
+    # B210 by serial, since it has no address. The serial still names the file and is
+    # noted beside the address.
+    networked = device in NETWORKED
+    snk_addr = surveyed_addr
+    if networked and not snk_addr and id_key == "serial" and m:
+        snk_addr = resolve_addr(args)
+    if networked and snk_addr:
+        snk_ident = {"addr": snk_addr}
+    else:
+        snk_ident = {id_key: id_val}
+    src_ident = ({"addr": "REPLACE_ME_SOURCE_IP"} if networked
+                 else {"serial": "REPLACE_ME_SOURCE_ID"})
+    src_blank = next(iter(src_ident))
 
     # Preference order: the recommended carrier first, then the rest. The resolver
     # takes the first candidate it finds inside a measured window, so this makes the
@@ -534,10 +583,11 @@ def publish_topology_draft(profile, d, stamp, force=False):
         H.append(f"//      {c:>9.5g} MHz   {where}"
                  + (f"   ({wide:g} MHz wide)" if wide else ""))
     H += ["//",
-          "//  ONE THING TO FILL IN: the far radio's serial, on the src node. Everything",
-          "//  else is from the survey -- this radio's identity, its connector, its",
-          "//  subdev, the gain it listened at, and the carriers it measured. A run",
-          "//  refuses the file until that serial is real, and names it.",
+          f"//  ONE THING TO FILL IN: the far radio's {'IP address' if networked else 'serial'}, "
+          f"on the src node ({src_blank}).",
+          "//  Everything else is from the survey -- this radio's identity, its",
+          "//  connector, its subdev, the gain it listened at, and the carriers it",
+          "//  measured. A run refuses the file until that blank is real, and names it.",
           "//",
           "//    ack_wireless   false -> the reply comes back over TCP, and snk.host",
           "//                            is the address the source dials.",
@@ -553,12 +603,19 @@ def publish_topology_draft(profile, d, stamp, force=False):
           "//    the reply       carrier is the runner-up, so it differs from the data",
           "//                   one as a wireless ACK requires. Only read when",
           "//                   ack_wireless is true.",
-          "//    serial         THE ONE BLANK: the far radio, from uhd_find_devices on",
-          "//                   its box. Radios are named by SERIAL throughout, not by",
-          "//                   address -- 192.168.40.2 is UHD's default for an X310,",
-          "//                   so two machines answer to it and both containers would",
-          "//                   claim the same node. A serial means the same thing on",
-          "//                   every box that reads this file.",
+          *(["//    addr           THE ONE BLANK: the far radio's IP address, from",
+             "//                   uhd_find_devices on its box (the addr: line).",
+             "//                   N210 and X310 are opened by ADDRESS: a serial= lookup",
+             "//                   broadcasts on every interface, and on a host with",
+             "//                   several radios it intermittently found nothing. A",
+             "//                   B210 has no address and keeps serial=. An address is",
+             "//                   only unique within one host's network (an X310",
+             "//                   defaults to 192.168.40.2 on every box), so the file is",
+             "//                   named by serial and each node's serial is noted",
+             "//                   beside its address."] if networked else
+            ["//    serial         THE ONE BLANK: the far radio, from uhd_find_devices on",
+             "//                   its box. A B210 is on USB and has no address, so it is",
+             "//                   named by serial."]),
           "//",
           "//  THE ACK ADDRESS IS snk.host, and it is written out below rather than",
           "//  left to a default -- a field you cannot see is a field you do not know",
@@ -640,7 +697,7 @@ def publish_topology_draft(profile, d, stamp, force=False):
         "nodes": [
             {"id": "src", "role": "tx", "host": "127.0.0.1",
              "radio": {
-                 "device": device, "serial": "REPLACE_ME_SOURCE_ID",
+                 "device": device, **src_ident,
                  "tx": {"ant": "TX/RX", "subdev": tx_subdev, "gain": tx_gain,
                         "freq_mhz": data_freq},
                  "rx": {"ant": "RX2", "subdev": src_ack_subdev, "gain": rx_gain,
@@ -648,7 +705,7 @@ def publish_topology_draft(profile, d, stamp, force=False):
             {"id": "snk", "role": "rx", "host": "127.0.0.1",
              "ports": {"ack": 5599},
              "radio": {
-                 "device": device, id_key: id_val,
+                 "device": device, **snk_ident,
                  "rx": {"ant": rx_ant, "subdev": rx_subdev, "gain": rx_gain,
                         "freq_mhz": data_freq},
                  "tx": {"ant": "TX/RX", "subdev": snk_ack_subdev, "gain": tx_gain,
@@ -681,6 +738,13 @@ def publish_topology_draft(profile, d, stamp, force=False):
     # Hints go BESIDE the blank, not only in the header: the field is where someone
     # is looking when they are about to type, and topologies take // comments now.
     hints = [
+        ('"addr": "REPLACE_ME_SOURCE_IP"',
+         "// THE BLANK: the source radio's IP (uhd_find_devices on its box, addr: line)"),
+        ('"serial": "REPLACE_ME_SOURCE_ID"',
+         "// THE BLANK: the source radio's serial (uhd_find_devices on its box)"),
+        *([(f'"addr": {json.dumps(snk_addr)}',
+            f"// this radio{', serial ' + id_val if id_key == 'serial' else ''}, opened "
+            f"by IP address")] if "addr" in snk_ident else []),
         (f'"freq_mhz": {json.dumps(ack_freq)}', ack_hint),
         (f'"freq_mhz": {json.dumps(data_freq)}', data_hint),
         # ── what each knob is, and which way to move it ──────────────────────
@@ -872,7 +936,7 @@ def main():
         except FileExistsError as e:
             sys.exit(f"[prepare] {e}")
         print(f"[prepare] topology draft: {path}")
-        print(f"[prepare]   replace REPLACE_ME_SOURCE_ID (uhd_find_devices on the "
+        print(f"[prepare]   replace {_draft_blank(path)} (uhd_find_devices on the "
               f"transmitting box), then:")
         print(f"[prepare]   ./run.sh --algo echo --topology "
               f"{os.path.splitext(os.path.basename(path))[0]} --node snk")
@@ -1144,7 +1208,7 @@ def main():
             tpath = publish_topology_draft(profile, d, stamp,
                                            force=getattr(a, "force", False))
             print(f"[prepare] topology draft: {tpath}")
-            print(f"[prepare]   replace REPLACE_ME_SOURCE_ID (uhd_find_devices on the "
+            print(f"[prepare]   replace {_draft_blank(tpath)} (uhd_find_devices on the "
                   f"transmitting box), then:")
             print(f"[prepare]   ./run.sh --algo echo --topology {tpath} --node snk")
         except Exception as e:

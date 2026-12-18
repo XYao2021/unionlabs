@@ -1,6 +1,6 @@
 // modulator.hpp — the constellation, and mapping bits on and off it.
 //
-// One Modulator serves every scheme (BPSK through 64-QAM, absolute and
+// One Modulator serves every scheme (BPSK through 1024-QAM, absolute and
 // differential) by holding a constellation table plus the bits-per-symbol that
 // follows from it. Differential variants add an encode/decode pass over the same
 // table rather than a second table.
@@ -38,7 +38,10 @@ enum class ModulationType {
     // ── Newly wired-in schemes (previously only in modulator_extended.hpp) ──
     APSK16,     // 16-APSK, 4+12 ring layout (DVB-S2 style)
     APSK32,     // 32-APSK, 4+12+16 ring layout
-    PI4QPSK     // pi/4-DQPSK (differential; handled specially in the threads)
+    PI4QPSK,    // pi/4-DQPSK (differential; handled specially in the threads)
+    // Appended (not inserted) so existing enum values keep their numbers.
+    QAM512,     // 512-QAM cross (24x24 minus 4x4 corners), quasi-Gray labelled
+    QAM1024     // 1024-QAM square (32x32), Gray labelled
 };
 
 class Modulator
@@ -60,6 +63,11 @@ private:
     void create_64QAM_constellation();
     void create_128QAM_constellation();
     void create_256QAM_constellation();
+    void create_512QAM_constellation();
+    void create_1024QAM_constellation();
+    // Gray-labelled QAM builders (all square and cross QAM go through these).
+    void create_square_qam(int bits);   // bits even: 16, 64, 256, 1024
+    void create_cross_qam(int bits);    // bits odd >= 5: 32, 128, 512
     void create_16APSK_constellation();   // 4+12 ring APSK
     void create_32APSK_constellation();   // 4+12+16 ring APSK
     void normalize_constellation();

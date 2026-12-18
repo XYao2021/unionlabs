@@ -290,7 +290,7 @@ def main(argv):
     a.add_argument("--roll_off", type=float, default=0.25)
     a.add_argument("--filter_type", default="rrc", choices=["rrc", "rc", "lp"])
     a.add_argument("--preamble", default="m-sequence", choices=["m-sequence", "zadoff"])
-    a.add_argument("--m", type=int, default=5, help="m-sequence order (len 2^m-1)")
+    a.add_argument("--m", type=int, default=6, help="m-sequence order (len 2^m-1); must match sdr_system (default 6)")
     a.add_argument("--add_preamble", type=int, default=1, choices=[0, 1])
     a.add_argument("--ofdm-fft", type=int, default=64, dest="ofdm_fft")
     a.add_argument("--ofdm-cp", type=int, default=16, dest="ofdm_cp")

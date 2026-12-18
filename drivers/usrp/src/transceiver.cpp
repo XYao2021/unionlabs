@@ -450,7 +450,8 @@ bool validate_tx_samples(const std::vector<std::complex<float>>& samples,
 void transmit_thread(uhd::usrp::multi_usrp::sptr usrp,
                      MutexFIFO<std::pair<size_t, std::vector<std::complex<float>>>>& filtered_fifo,
                      double tx_rate, std::vector<unsigned long> channel, double UHD_timeout,
-                     std::atomic<bool>& stop_sign, float tx_scale, size_t tx_spb)
+                     std::atomic<bool>& stop_sign, float tx_scale, size_t tx_spb,
+                     double tx_lead_us)
 {
     uhd::set_thread_priority_safe(1.0, true);
 
@@ -532,6 +533,18 @@ void transmit_thread(uhd::usrp::multi_usrp::sptr usrp,
                               << (0.9f / peak) << " to do this up front."
                               << std::endl;
             }
+        }
+        // Silent lead-in. Each burst switches the radio's transmit path on, and on
+        // some front ends (N210 with SBX/CBX daughterboards: the TX path is gated per
+        // burst) the frequency is pulled for tens of microseconds while it settles.
+        // Whatever is sent in that window arrives chirped -- with a 31-symbol
+        // preamble that was the whole preamble, and the receiver locked late.
+        // Zeros here let the front end settle before the guard and preamble.
+        if (tx_lead_us > 0.0) {
+            const size_t lead = static_cast<size_t>(std::lround(tx_lead_us * 1e-6 * tx_rate));
+            if (lead > 0)
+                message.second.insert(message.second.begin(), lead,
+                                      std::complex<float>(0.0f, 0.0f));
         }
         const std::vector<std::complex<float>>& samples = message.second;
         // save_block_to_txt(samples, 0, "transmit");

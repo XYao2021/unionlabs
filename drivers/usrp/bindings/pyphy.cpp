@@ -262,7 +262,7 @@ PYBIND11_MODULE(pyphy, m){
           py::arg("k") = 256);
 
     // ---- sync / carrier recovery ----
-    m.def("preamble", &preamble, py::arg("m") = 5, "m-sequence preamble (2^m-1 symbols)");
+    m.def("preamble", &preamble, py::arg("m") = 6, "m-sequence preamble (2^m-1 symbols; default 6 = 63, as sdr_system)");
     m.def("acq", &acq, py::arg("syms"), py::arg("preamble"), py::arg("ndata"),
           py::arg("sps") = 1, py::arg("threshold") = 15.0f,
           "frame + symbol-timing sync -> (aligned [preamble|data], detected, peak, tau)");

@@ -65,6 +65,11 @@ KNOBS (environment variables; defaults mirror algorithms/_shared/fl.py)
     FL_HIDDEN=64  FL_ROUNDS=20  FL_LOCAL_STEPS=30  FL_LR=0.1  FL_BATCH=64
     FL_CLIENTS=1  FL_CLIENT_ID=0     one shard per client process; give each its own id
     FL_SYNTHETIC=1                    skip MNIST, use the synthetic set
+    FL_PARTITION=iid                  how the training set is split across clients:
+                                      iid (shuffled) | label (NON-IID label skew: sort by
+                                      digit, cut into CLIENTS*FL_SHARDS blocks, deal
+                                      FL_SHARDS blocks to each client)
+    FL_SHARDS=2                       label blocks per client (1 = most skewed)
     Over the radio the payload is the whole model (hidden=64 -> ~200 kB/round), so for a
     quick on-air demo shrink it:  FL_HIDDEN=16 ./run.sh --algo fl --role client ...
 """
@@ -73,7 +78,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "_shared"))
-from fl_core import get_dataset, iid_shards, local_train, fedavg   # noqa: E402
+from fl_core import get_dataset, iid_shards, label_shards, local_train, fedavg   # noqa: E402
 from mnist_sgd_over_sdr import TinyMLP                              # noqa: E402
 
 
@@ -101,6 +106,8 @@ BATCH       = _env("FL_BATCH", int, 64)
 CLIENTS     = _env("FL_CLIENTS", int, _env("UNION_CLIENTS", int, FL_ROLE_COUNT))
 CLIENT_ID   = _env("FL_CLIENT_ID", int, FL_ROLE_INDEX)
 SYNTHETIC   = _env("FL_SYNTHETIC", int, 0)
+PARTITION   = _env("FL_PARTITION", str, "iid").lower()
+SHARDS      = _env("FL_SHARDS", int, 2)
 
 
 class FL:
@@ -122,10 +129,20 @@ class FL:
             print(f"[fl] server: FedAvg over {CLIENTS} client(s), hidden={HIDDEN}, "
                   f"{self.model.n_params} params/round")
         else:
-            self.X, self.y = iid_shards(Xtr, ytr, CLIENTS, seed=1)[CLIENT_ID]
+            if PARTITION in ("label", "noniid", "non-iid"):
+                # every client computes the same split (same seed), and keeps its own
+                self.X, self.y = label_shards(Xtr, ytr, CLIENTS, SHARDS, seed=1)[CLIENT_ID]
+                part = f"NON-IID ({SHARDS} label block(s) per client)"
+            elif PARTITION == "iid":
+                self.X, self.y = iid_shards(Xtr, ytr, CLIENTS, seed=1)[CLIENT_ID]
+                part = "IID"
+            else:
+                raise ValueError(f"FL_PARTITION={PARTITION!r}: use iid or label")
             self.rng = np.random.RandomState(100 + CLIENT_ID)
-            print(f"[fl] client {CLIENT_ID}: {len(self.X)} samples, hidden={HIDDEN}, "
-                  f"{LOCAL_STEPS} local SGD steps/round, {self.model.n_params} params/round")
+            digits = ",".join(str(int(d)) for d in np.unique(self.y))
+            print(f"[fl] client {CLIENT_ID}: {len(self.X)} samples, {part}, digits {digits}, "
+                  f"hidden={HIDDEN}, {LOCAL_STEPS} local SGD steps/round, "
+                  f"{self.model.n_params} params/round")
 
     # ── WHAT TO TRANSMIT ──
     def transmit(self):

@@ -86,7 +86,8 @@ class RealMediumClient:
 
     def __init__(self, agent_id, tx_args, sense_rx_args=None, ap_host="127.0.0.1",
                  ap_port=5599, tx_gain=89, scheme="QPSK", threshold_db=None,
-                 slot_host=None, slot_port=5600, slot_ms=150, **opts):
+                 slot_host=None, slot_port=5600, slot_ms=150, decode_grace_ms=1000,
+                 frame_align=False, **opts):
         from marl_phy import SenseStream                      # noqa
         from ap_multi import AgentAckClient
         self.id = agent_id
@@ -95,7 +96,23 @@ class RealMediumClient:
         # arbitrates at the next tick). So the collision-detection wait is slot-scaled,
         # and a collision naturally costs the agent ~1 slot of backoff.
         slotted = slot_host is not None
-        ack_to = max(1.0, slot_ms / 1000.0 * 1.2) if slotted else 3.0
+        # the AP judges a slot decode_grace_ms after it ends (ap_multi --decode-grace-ms),
+        # so the verdict can take that long on top of the slot itself
+        ack_to = (max(1.0, slot_ms / 1000.0 * 1.2) + decode_grace_ms / 1000.0
+                  if slotted else 3.0)
+        # FRAME ALIGNMENT. fire() blocks until the verdict (~grace), so free-running agents
+        # drift apart and almost never choose the same slot: the medium becomes an
+        # accidental TDMA and there is no contention to learn from (testbed 2026-12-10:
+        # 12 collisions in ~450 slots, both agents -> P(tx)~0.95). With frame_align every
+        # agent acts only on ticks k % F == 0, F = grace slots + 3, so all agents decide in
+        # the SAME slot each frame and the verdict is back before the next frame.
+        self._frame = 0
+        if slotted and frame_align:
+            lag = -(-int(decode_grace_ms) // int(slot_ms))
+            self._frame = lag + 3
+            ack_to = (lag + 2) * slot_ms / 1000.0
+            print("[agent %d] frame-aligned: acting every %d slots (%.0f ms), verdict wait %.2f s"
+                  % (agent_id, self._frame, self._frame * slot_ms, ack_to), flush=True)
         # Transport that MATCHES ap_multi: a persistent HELLO socket + one-way
         # id-tagged burst + wait-for-ACK. AgentAckClient tags byte 0 = agent id.
         self._tx = AgentAckClient(agent_id, tx_args=tx_args, ap_host=ap_host,
@@ -111,8 +128,12 @@ class RealMediumClient:
             self._slot = SlotClient(slot_host, slot_port)
 
     def wait_slot(self):
-        if self._slot is not None:
-            self._slot.wait_slot()
+        if self._slot is None:
+            return
+        while True:
+            k = self._slot.wait_slot()
+            if k is None or k < 0 or not self._frame or k % self._frame == 0:
+                return
 
     def step(self, transmit):
         busy = False
@@ -270,6 +291,12 @@ def main(argv):
     a.add_argument("--slot-port", type=int, default=5600)
     a.add_argument("--slot-ms", type=int, default=150,
                    help="slot duration in ms — MUST match slot_sync.py --slot-ms (sizes the ACK wait)")
+    a.add_argument("--decode-grace-ms", type=int, default=1000,
+                   help="MUST match ap_multi.py --decode-grace-ms: how much longer to wait "
+                        "for the AP's verdict, which comes that long after the slot")
+    a.add_argument("--frame-align", action="store_true",
+                   help="slotted mode: all agents act on the same tick every (grace slots + 3) "
+                        "slots, so their choices really contend (see RealMediumClient)")
     a.add_argument("--out", default=None, help="save this agent's actor here")
     args = a.parse_args(argv)
 
@@ -289,7 +316,9 @@ def main(argv):
                                   sense_rx_args=args.sense_rx_args, ap_host=args.ap_host,
                                   ap_port=args.ap_port, tx_gain=args.tx_gain,
                                   scheme=args.scheme, slot_host=args.slot_host,
-                                  slot_port=args.slot_port, slot_ms=args.slot_ms, **phy_opts)
+                                  slot_port=args.slot_port, slot_ms=args.slot_ms,
+                                  decode_grace_ms=args.decode_grace_ms,
+                                  frame_align=args.frame_align, **phy_opts)
     out = args.out or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
                                    "marl_multi", "results",
                                    "agent%d.pt" % args.id)

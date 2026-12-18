@@ -120,18 +120,24 @@ if [ -d "$HERE/algorithms" ]; then
   done
 fi
 
-# ── topologies/ and searching/ START EMPTY, except for their README ──
-# The example wirings are NOT copied here. They used to be, and a fresh session then
-# opened on ten topologies nobody had written, which is noise when the first question
-# is "what have I got" -- and worse, it put every example name in TWO places at once:
-# here and in the checkout. `./run.sh topologies` then reported half its listing as
-# "SHADOWED, not read", and editing the copy that is never read is a real way to lose
-# an afternoon. With nothing seeded, a name exists in exactly one place.
-#
-# Nothing is lost: union/topology.py searches the checkout too, so every example still
-# resolves by name (./run.sh topologies lists them, --topology echo-pair-radio runs
-# one). What changes is that /workspace holds only what this account made -- the
-# surveys prepare.sh writes and the topologies drafted from them.
+# ── topologies/: the TEMPLATE and the examples, tracking the image, edits protected ──
+# They used to be left out, so a session opened on an empty folder and the first
+# question -- "what does a topology look like?" -- had no answer where people look.
+# The reason they were left out was the same name in two places (here and the checkout),
+# with `./run.sh topologies` calling half of them SHADOWED. That is handled now: this copy
+# is the one read (it comes first in the search path), and the lister stays quiet while
+# it is identical to the image's, so it only speaks up once the two really differ.
+# reseed keeps an edited copy and leaves the image's version beside it as .repo.
+# The drafts prepare.sh writes land here too, next to the TEMPLATE they resemble.
+if [ -d "$HERE/topologies" ]; then
+  for t in "$HERE"/topologies/*.json "$HERE"/topologies/*.jsonc; do
+    [ -e "$t" ] || continue
+    n="$(basename "$t")"
+    reseed file "$t" "$ROOT/topologies/$n" "topologies/$n"
+  done
+fi
+
+# ── searching/ STARTS EMPTY, except for its README: it holds this account's surveys ──
 for d in topologies searching; do
   [ -e "$HERE/$d/README.md" ] || continue
   reseed file "$HERE/$d/README.md" "$ROOT/$d/README.md" "$d/README.md"

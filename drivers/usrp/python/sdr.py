@@ -57,7 +57,7 @@ OPTIONS = {
     "chirp-sf": (True, '7', "LoRa spreading factor 7-12; chirp symbol duration = 2^SF / bandwidth"),
     "chirp-down": (True, '0', "generate a down-chirp instead of an up-chirp (default up)"),
     "preamble": (True, 'm-sequence', "Preamble type: m-sequence or zadoff"),
-    "m": (True, '5', "m-sequence order (length = 2^m-1)"),
+    "m": (True, '6', "m-sequence order (length = 2^m-1). Default 6 (63 symbols): on N210 links a 31-symbol preamble (m=5) failed to acquire. MUST match on TX and RX."),
     "add_preamble": (True, '1', "Prepend preamble to each packet"),
     "U": (True, '2', "TX pulse-shaper upsampling factor (wire sps = U/D)"),
     "D": (True, '1', "TX pulse-shaper downsampling factor (wire sps = U/D)"),
@@ -117,21 +117,24 @@ OPTIONS = {
     "ofdm-fft": (True, '64', "OFDM FFT size (number of subcarriers)"),
     "ofdm-cp": (True, '16', "OFDM cyclic-prefix length (>= channel delay spread)"),
     "allow-rate-coercion": (True, '0', "Transmit/receive even when UHD could not give the exact --tx-rate / --rx-rate you asked for. Off by default: a coerced rate leaves the preamble correlating but drifts the payload's symbol timing, so the link syncs and then decodes garbage. Prefer a rate the device can hit exactly (master_clock_rate / integer)."),
+    "tx-lead-us": (True, '64', "Silent lead-in (microseconds of zero samples) sent before every burst so the transmit front end settles before the guard and preamble. N210 SBX/CBX front ends pull the frequency for ~40 us at each burst start. 0 = none (previous behaviour)."),
     "tx-spb": (True, '0', "Samples per send() call in the transmit loop (0 = the device's get_max_num_samps()). Diagnostic: if a defect sits at a fixed offset inside every burst, changing this moves it when a chunk boundary is responsible, and leaves it put when one is not."),
     "tx-scale": (True, '1', "TX digital back-off for the single-carrier waveform, multiplied into every sample before the DAC (1.0 = unchanged). fc32 full scale is 1.0, so if [TX VALIDATE] reports a peak above that the DAC is clipping — which distorts the payload while the preamble still correlates. Try 0.7, then lower."),
     "ofdm-tx-peak": (True, '0.5', "OFDM TX peak scaling (high PAPR — keep the DAC out of clipping)"),
     "lora-sf": (True, '8', "LoRa/CSS spreading factor 7-12 for --waveform lora (2^SF chips/symbol; higher = more processing gain / range, slower)"),
     "lora-sync-word": (True, '18', "LoRa network id (2 sync symbols after the preamble); RX rejects frames with a different word. 18=0x12 private, 52=0x34 public. Must match TX & RX"),
     "sps": (True, '2', "Samples per symbol (informational)"),
-    "timing_loop_bw": (True, '0.0149999997', "Gardner TED loop bandwidth BnT"),
-    "timing_damping": (True, '0.707000017', "Gardner TED damping factor"),
+    "timing": (True, 'interp', "Symbol-timing recovery after ACQ: integer | interp | gardner | oerder. integer = legacy whole-sample ACQ choice (up to +-1/2 sample error: T/4 at 2 sps, which breaks 16-QAM+). interp = preamble-correlation fractional estimate + windowed-sinc interpolation (default; data-aided, no loop). gardner = interp start + Gardner TED loop that tracks sample-clock drift over long bursts (see --timing_loop_bw). oerder = Oerder-Meyr square-law estimate over the whole burst (non-data-aided). RX-side only."),
+    "timing_loop_bw": (True, '0.00200000009', "Gardner loop noise bandwidth BnT (--timing gardner only). Larger follows faster drift but adds jitter on dense QAM."),
+    "timing_damping": (True, '0.707000017', "Gardner loop damping factor (--timing gardner only)"),
     "cfo_prior_alpha": (True, '1', "Cross-burst CFO estimate smoothing (EMA alpha). 1.0=per-burst (cold LO, default); <1.0 blends history (warm resident LO only, e.g. 0.5)"),
     "phase_loop_bw": (True, '0.0199999996', "Phase PLL loop bandwidth"),
     "phase_damping": (True, '0.707000017', "Phase PLL damping factor"),
-    "eq_taps": (True, '11', "Number of equaliser taps"),
-    "eq_mu": (True, '0.300000012', "Equalizer NLMS step (used for DD tracking / real-preamble training)"),
-    "eq_dd": (True, '0', "Equalizer decision-directed tracking after training (default off: the LS-trained eq is exact frozen; DD can diverge on noisy dense QAM)"),
-    "eq_type": (True, 'None', "Equaliser type: LMS / RLS / DFE / None. Default None: on a clean cabled link no equaliser is needed, and the LMS loop currently DIVERGES on the real signal (decision-directed error grows and destroys the symbols) — verified on hardware, where None decodes the message and LMS produces garbage. Leave None until the LMS/RLS/DFE update is debugged."),
+    "eq_type": (True, 'None', "Channel equaliser, trained per burst on the known preamble (no blind convergence): none | ls | lms | dfe. ls = linear FIR, least-squares trained then frozen (safe for every scheme; removes static ISI from filters, residual timing and short multipath). lms = ls + decision-directed NLMS tracking (--eq_mu). dfe = ls feed-forward + decision-feedback taps (--eq_fb_taps) for strong post-cursor echoes. The decision delay is chosen per burst. (RLS is retired and maps to ls.) RX-side only."),
+    "eq_taps": (True, '11', "Equaliser feed-forward taps (made odd). The 63-symbol preamble trains up to ~25 taps; more taps = more noise enhancement on clean links."),
+    "eq_fb_taps": (True, '3', "DFE feedback taps (--eq_type dfe)"),
+    "eq_mu": (True, '0.00999999978', "NLMS step for --eq_type lms, or dfe with --eq_dd. Keep <= 0.02 on dense QAM."),
+    "eq_dd": (True, '0', "dfe only: also adapt the DFE by decision-directed NLMS over the data (lms always adapts; ls never does)."),
 }
 
 # python-identifier -> cpp-option-name
@@ -234,21 +237,24 @@ PY2CPP = {
     "ofdm_fft": "ofdm-fft",
     "ofdm_cp": "ofdm-cp",
     "allow_rate_coercion": "allow-rate-coercion",
+    "tx_lead_us": "tx-lead-us",
     "tx_spb": "tx-spb",
     "tx_scale": "tx-scale",
     "ofdm_tx_peak": "ofdm-tx-peak",
     "lora_sf": "lora-sf",
     "lora_sync_word": "lora-sync-word",
     "sps": "sps",
+    "timing": "timing",
     "timing_loop_bw": "timing_loop_bw",
     "timing_damping": "timing_damping",
     "cfo_prior_alpha": "cfo_prior_alpha",
     "phase_loop_bw": "phase_loop_bw",
     "phase_damping": "phase_damping",
+    "eq_type": "eq_type",
     "eq_taps": "eq_taps",
+    "eq_fb_taps": "eq_fb_taps",
     "eq_mu": "eq_mu",
     "eq_dd": "eq_dd",
-    "eq_type": "eq_type",
 }
 
 _UNSET = object()
@@ -305,7 +311,7 @@ class SDR:
                  chirp_sf=_UNSET, # =7  LoRa spreading factor 7-12; chirp symbol duration = 2^SF /...
                  chirp_down=_UNSET, # =0  generate a down-chirp instead of an up-chirp (default up)
                  preamble=_UNSET, # =m-sequence  Preamble type: m-sequence or zadoff
-                 m=_UNSET, # =5  m-sequence order (length = 2^m-1)
+                 m=_UNSET, # =6  m-sequence order (length = 2^m-1). Default 6 (63 symbols):...
                  add_preamble=_UNSET, # =1  Prepend preamble to each packet
                  U=_UNSET, # =2  TX pulse-shaper upsampling factor (wire sps = U/D)
                  D=_UNSET, # =1  TX pulse-shaper downsampling factor (wire sps = U/D)
@@ -364,21 +370,24 @@ class SDR:
                  ofdm_fft=_UNSET, # =64  OFDM FFT size (number of subcarriers)
                  ofdm_cp=_UNSET, # =16  OFDM cyclic-prefix length (>= channel delay spread)
                  allow_rate_coercion=_UNSET, # =0  Transmit/receive even when UHD could not give the exact...
+                 tx_lead_us=_UNSET, # =64  Silent lead-in (microseconds of zero samples) sent before...
                  tx_spb=_UNSET, # =0  Samples per send() call in the transmit loop (0 = the...
                  tx_scale=_UNSET, # =1  TX digital back-off for the single-carrier waveform,...
                  ofdm_tx_peak=_UNSET, # =0.5  OFDM TX peak scaling (high PAPR — keep the DAC out of...
                  lora_sf=_UNSET, # =8  LoRa/CSS spreading factor 7-12 for --waveform lora (2^SF...
                  lora_sync_word=_UNSET, # =18  LoRa network id (2 sync symbols after the preamble); RX...
                  sps=_UNSET, # =2  Samples per symbol (informational)
-                 timing_loop_bw=_UNSET, # =0.0149999997  Gardner TED loop bandwidth BnT
-                 timing_damping=_UNSET, # =0.707000017  Gardner TED damping factor
+                 timing=_UNSET, # =interp  Symbol-timing recovery after ACQ: integer | interp |...
+                 timing_loop_bw=_UNSET, # =0.00200000009  Gardner loop noise bandwidth BnT (--timing gardner only)....
+                 timing_damping=_UNSET, # =0.707000017  Gardner loop damping factor (--timing gardner only)
                  cfo_prior_alpha=_UNSET, # =1  Cross-burst CFO estimate smoothing (EMA alpha). 1.0=per-...
                  phase_loop_bw=_UNSET, # =0.0199999996  Phase PLL loop bandwidth
                  phase_damping=_UNSET, # =0.707000017  Phase PLL damping factor
-                 eq_taps=_UNSET, # =11  Number of equaliser taps
-                 eq_mu=_UNSET, # =0.300000012  Equalizer NLMS step (used for DD tracking / real-preamble...
-                 eq_dd=_UNSET, # =0  Equalizer decision-directed tracking after training...
-                 eq_type=_UNSET, # =None  Equaliser type: LMS / RLS / DFE / None. Default None: on a...
+                 eq_type=_UNSET, # =None  Channel equaliser, trained per burst on the known preamble...
+                 eq_taps=_UNSET, # =11  Equaliser feed-forward taps (made odd). The 63-symbol...
+                 eq_fb_taps=_UNSET, # =3  DFE feedback taps (--eq_type dfe)
+                 eq_mu=_UNSET, # =0.00999999978  NLMS step for --eq_type lms, or dfe with --eq_dd. Keep <=...
+                 eq_dd=_UNSET, # =0  dfe only: also adapt the DFE by decision-directed NLMS over...
                  binary=None, extra=None):
         self.binary = binary or DEFAULT_BINARY
         self.opts = {}
@@ -482,21 +491,24 @@ class SDR:
             ofdm_fft=ofdm_fft,
             ofdm_cp=ofdm_cp,
             allow_rate_coercion=allow_rate_coercion,
+            tx_lead_us=tx_lead_us,
             tx_spb=tx_spb,
             tx_scale=tx_scale,
             ofdm_tx_peak=ofdm_tx_peak,
             lora_sf=lora_sf,
             lora_sync_word=lora_sync_word,
             sps=sps,
+            timing=timing,
             timing_loop_bw=timing_loop_bw,
             timing_damping=timing_damping,
             cfo_prior_alpha=cfo_prior_alpha,
             phase_loop_bw=phase_loop_bw,
             phase_damping=phase_damping,
+            eq_type=eq_type,
             eq_taps=eq_taps,
+            eq_fb_taps=eq_fb_taps,
             eq_mu=eq_mu,
-            eq_dd=eq_dd,
-            eq_type=eq_type
+            eq_dd=eq_dd
         )
         for _k, _v in _kw.items():
             if _v is not _UNSET:

@@ -178,7 +178,7 @@ At the end of the sink's survey:
 ```
 [prepare] available frequencies (2400, 2450, ... MHz) saved: ...
 [prepare] topology draft: /workspace/experiments/topologies/draft-<SINK_SERIAL>-<time>.jsonc
-[prepare]   replace REPLACE_ME_SOURCE_ID ..., then:
+[prepare]   replace REPLACE_ME_SOURCE_IP (N210/X310) or REPLACE_ME_SOURCE_ID (B210) ..., then:
 [prepare]   ./run.sh --algo echo --topology <that file> --node snk
 ```
 
@@ -211,7 +211,8 @@ nodes: `src` (tx) and `snk` (rx).
 
 | Field | Set it to |
 |---|---|
-| `src.radio.serial` | `"REPLACE_ME_SOURCE_ID"` → the **source** serial from STEP 1. A run refuses the file until this is real, and names the field. |
+| `src.radio.addr` (N210, X310) | `"REPLACE_ME_SOURCE_IP"` → the **source** radio's IP address from STEP 1 (the `addr:` line of `uhd_find_devices`). N210 and X310 are opened by address: a `serial=` lookup broadcasts on every interface and, with several radios on one host, sometimes finds nothing. The sink's own node is written with its address too, and its serial is noted beside it. A run refuses the file until the blank is real, and names the field. |
+| `src.radio.serial` (B210) | `"REPLACE_ME_SOURCE_ID"` → the **source** serial from STEP 1. A B210 is on USB and has no address. |
 | `src.radio.device` | **Only for a mixed pair.** The draft copies the sink's model to both nodes. If the source is a different model, change it (`"x310"`, `"n210"` or `"b210"`) and also fix `src.tx.subdev`, `src.tx.gain`, `src.rx.subdev` and `src.rx.gain` from the table in §0. |
 
 ### Choose how the link-layer ACK comes back
@@ -234,6 +235,13 @@ must be cabled.
 
 **A receive-only radio, such as an N210 with a bare TX/RX, cannot ACK over the air.** Use
 `"ack_wireless": false`.
+
+**No ACK at all.** Run both nodes with `--ack none` (or `export UNION_ACK=none`). The
+modem then uses its plain `tx` / `rx` roles: no ARQ, nothing comes back, and each node
+needs only its data connector. It also works for algorithm runs: each chunk is sent 3
+times, 200 ms apart (`--usrp-set tx_reps=… interval=…`), and a chunk lost every time
+stays lost. `--ack rf|tcp` likewise overrides the file for one run. Both ends must use
+the same value.
 
 ### Check against your rig
 

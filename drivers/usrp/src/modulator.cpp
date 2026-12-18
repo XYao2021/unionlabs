@@ -74,6 +74,12 @@ void Modulator::create_constellation()
         case ModulationType::QAM256:
             create_256QAM_constellation();
             break;
+        case ModulationType::QAM512:
+            create_512QAM_constellation();
+            break;
+        case ModulationType::QAM1024:
+            create_1024QAM_constellation();
+            break;
         // ── Differential QAM: identical constellation to the absolute
         //    version; the differential flag handles encode/decode.
         //    (Previously these fell through to the "Unknown" default,
@@ -143,101 +149,91 @@ void Modulator::create_8psk_constellation()
     normalize_constellation();
 }
 
-void Modulator::create_16QAM_constellation()
-{
-    bps = 4;
-    std::vector<float> levels = {-3.0f, -1.0f, 1.0f, 3.0f};
+// ── QAM constellations ────────────────────────────────────────────────────
+//
+// Every QAM table is GRAY labelled: the constellation index of a point IS its
+// bit label (modulate() writes bits MSB-first as the index, demodulate() and
+// soft_demodulate_llr() read them back the same way), so ordering the table by
+// Gray label is all it takes. Two points one grid step apart then differ in one
+// bit, so the most likely symbol error costs one bit, not up to log2(M). This
+// matters more the denser the constellation (and it is what BICM soft decoding
+// assumes). Before 2026-12-10 the tables were natural row-major order.
+//
+// Levels are the odd integers ±1, ±3, ...; normalize_constellation() scales the
+// table to unit average energy.
 
-    for (int i = 0; i < 4; i++){
-        for (int j = 0; j < 4; j++){
-            constellation.push_back(std::complex<float>(levels[j], levels[i]));
+static inline int gray_code(int p) { return p ^ (p >> 1); }
+
+// Square QAM, `bits` even: a 2^(bits/2) x 2^(bits/2) grid. The high half of the
+// label is the Gray code of the I position, the low half that of the Q position.
+void Modulator::create_square_qam(int bits)
+{
+    bps = bits;
+    const int k = bits / 2, L = 1 << k;
+    constellation.assign(static_cast<size_t>(1) << bits, {0.0f, 0.0f});
+    for (int pi = 0; pi < L; ++pi)
+        for (int pq = 0; pq < L; ++pq) {
+            const float x = static_cast<float>(2 * pi - (L - 1));
+            const float y = static_cast<float>(2 * pq - (L - 1));
+            constellation[(gray_code(pi) << k) | gray_code(pq)] = {x, y};
         }
-    }
     normalize_constellation();
 }
 
-void Modulator::create_32QAM_constellation()
+// Cross QAM, `bits` = 2m+1 odd (m >= 2): 32-, 128-, 512-QAM (32 uses a table).
+// Shape: an S x S square, S = 3*2^(m-1), minus its four corner blocks of
+// 2^(m-2) x 2^(m-2) points (32 = 6x6-4, 128 = 12x12-16, 512 = 24x24-64).
+// Labels (quasi-Gray, the usual fold construction): Gray-label a 2^(m+1) x 2^m
+// rectangle (I position -> high m+1 bits, Q position -> low m bits). The columns
+// that stick out past the square (|x| > S-1) are transposed into the empty
+// bands above (right side) and below (left side) the rectangle. Neighbours stay
+// one bit apart everywhere except across the fold seams.
+void Modulator::create_cross_qam(int bits)
 {
-    bps = 5;
-
-    // 32QAM uses a cross pattern
-    // Inner square: 4x4 = 16 points (same as 8-PSK)
-    std::vector<float> inner_levels = {-3.0f, -1.0f, 1.0f, 3.0f};
-    for (float i : inner_levels){
-        for (float j : inner_levels){
-            constellation.push_back(std::complex<float>(j, i));
+    bps = bits;
+    if (bits == 5) {
+        // 32-QAM: the fold leaves 16 of 52 neighbour pairs 2 bits apart
+        // (1.31 bits/neighbour). This table, found by a label-swap search, has
+        // only 4 such pairs (1.08). Entry i is the point whose label is i.
+        static const int T32[32][2] = {
+            {-3,5}, {-1,-3}, {-3,3}, {-1,-5}, {-5,-3}, {-3,-3}, {-5,3}, {-3,-5},
+            {-1,5}, {-1,-1}, {-1,3}, {-1,1}, {-5,-1}, {-3,-1}, {-5,1}, {-3,1},
+            {3,-3}, {1,-3}, {3,-5}, {1,-5}, {5,-3}, {5,-1}, {5,3}, {5,1},
+            {1,5}, {1,-1}, {1,3}, {1,1}, {3,5}, {3,-1}, {3,3}, {3,1}};
+        constellation.clear();
+        for (const auto& t : T32)
+            constellation.push_back({static_cast<float>(t[0]), static_cast<float>(t[1])});
+        normalize_constellation();
+        return;
+    }
+    const int m = (bits - 1) / 2;
+    const int W = 1 << (m + 1), H = 1 << m;      // rectangle: W columns, H rows
+    const int S = 3 << (m - 1);                  // side of the enclosing square
+    constellation.assign(static_cast<size_t>(1) << bits, {0.0f, 0.0f});
+    for (int pi = 0; pi < W; ++pi)
+        for (int pq = 0; pq < H; ++pq) {
+            int x = 2 * pi - (W - 1);
+            int y = 2 * pq - (H - 1);
+            if (x > S - 1) {                     // right overflow -> top band
+                const int c = (x - (S + 1)) / 2; //   0 = column nearest the square
+                x = y;  y = H + 1 + 2 * c;
+            } else if (x < -(S - 1)) {           // left overflow -> bottom band
+                const int c = (-x - (S + 1)) / 2;
+                x = y;  y = -(H + 1 + 2 * c);
+            }
+            constellation[(gray_code(pi) << m) | gray_code(pq)] =
+                {static_cast<float>(x), static_cast<float>(y)};
         }
-    }
-
-    // Outer points: 4 on each axis -> 16 points
-    std::vector<float> outer_levels = {-5.0, 5.0};
-    for (float val : outer_levels){
-        constellation.push_back(std::complex<float>(val, -3.0f));
-        constellation.push_back(std::complex<float>(val, -1.0f));
-        constellation.push_back(std::complex<float>(val, 1.0f));
-        constellation.push_back(std::complex<float>(val, 3.0f));
-        constellation.push_back(std::complex<float>(-3.0f, val));
-        constellation.push_back(std::complex<float>(-1.0f, val));
-        constellation.push_back(std::complex<float>(1.0f, val));
-        constellation.push_back(std::complex<float>(3.0f, val));
-    }
-
-    // Keep only first 32 points (symmetric selection)
-    constellation.resize(32);
     normalize_constellation();
 }
 
-void Modulator::create_64QAM_constellation()
-{
-    bps = 6;
-    std::vector<float> levels = {-7.0f, -5.0f, -3.0f, -1.0f, 1.0f, 3.0f, 5.0f, 7.0f};
-
-    for (int i = 0; i < 8; i++){
-        for (int j = 0; j < 8; j++){
-            constellation.push_back(std::complex<float>(levels[j], levels[i]));
-        }
-    }
-    normalize_constellation();
-}
-
-void Modulator::create_128QAM_constellation()
-{
-    bps = 7;
-
-    // 128-QAM is a "cross" constellation: a 12×12 grid (144 points) with the
-    // four 2×2 corner blocks removed (144 − 16 = 128 points).
-    // The previous version pushed 96 points then resize(128)'d, which padded
-    // the constellation with 32 duplicate (0,0) points → many symbols were
-    // indistinguishable and demodulation failed.
-    std::vector<float> levels =
-        {-11.f,-9.f,-7.f,-5.f,-3.f,-1.f,1.f,3.f,5.f,7.f,9.f,11.f}; // 12 levels
-    auto is_corner = [](float x, float y){
-        return (std::abs(x) > 8.0f) && (std::abs(y) > 8.0f);       // 2×2 corner block
-    };
-    for (float y : levels)
-        for (float x : levels)
-            if (!is_corner(x, y))
-                constellation.push_back(std::complex<float>(x, y));
-    // Exactly 128 points by construction.
-    normalize_constellation();
-}
-
-void Modulator::create_256QAM_constellation()
-{
-    bps = 8;
-
-    std::vector<float> levels;
-    for (int i = -15; i <= 15; i+=2){
-        levels.push_back(static_cast<float>(i));  // static_cast<type>(i) convert i to type(i)
-    }
-
-    for (int i = 0; i < 16; i++){
-        for (int j = 0; j < 16; j++){
-            constellation.push_back(std::complex<float>(levels[j], levels[i]));
-        }
-    }
-    normalize_constellation();
-}
+void Modulator::create_16QAM_constellation()   { create_square_qam(4);  }
+void Modulator::create_32QAM_constellation()   { create_cross_qam(5);   }
+void Modulator::create_64QAM_constellation()   { create_square_qam(6);  }
+void Modulator::create_128QAM_constellation()  { create_cross_qam(7);   }
+void Modulator::create_256QAM_constellation()  { create_square_qam(8);  }
+void Modulator::create_512QAM_constellation()  { create_cross_qam(9);   }
+void Modulator::create_1024QAM_constellation() { create_square_qam(10); }
 
 // 16-APSK: inner ring 4 points, outer ring 12 points (DVB-S2 style).
 // Points are laid out ring-by-ring so the index→point mapping is
@@ -328,6 +324,8 @@ std::string Modulator::get_modulation_name() const {
         {ModulationType::QAM64,   "64-QAM"},
         {ModulationType::QAM128,  "128-QAM"},
         {ModulationType::QAM256,  "256-QAM"},
+        {ModulationType::QAM512,  "512-QAM"},
+        {ModulationType::QAM1024, "1024-QAM"},
         // BUG FIX (Bug 9): differential types were missing → returned empty string
         {ModulationType::DBPSK,   "DBPSK"},
         {ModulationType::DQPSK,   "DQPSK"},
@@ -706,6 +704,27 @@ void demodulation_thread(MutexFIFO<std::pair<size_t, std::vector<std::complex<fl
             bits = pi4.decode(symbols.second);   // differential phase → bits
         } else {
             bits = Modulation.demodulate(symbols.second);
+        }
+
+        // Decision-directed EVM: RMS distance to the nearest constellation point,
+        // relative to the RMS of those points. Optimistic once symbols start being
+        // decided wrongly, but the right yardstick for "can this link carry this
+        // QAM order" (rule of thumb: EVM must sit well under half the scheme's
+        // minimum distance, i.e. ~12% for 16-QAM, ~6% for 64-QAM, ~3% for 256-QAM).
+        if (!is_pi4 && !Modulation.is_differential_scheme() && !symbols.second.empty()) {
+            const auto& C = Modulation.get_constellation();
+            double err = 0.0, ref = 0.0;
+            for (const auto& r : symbols.second) {
+                float best = 1e30f; std::complex<float> bp{0.f, 0.f};
+                for (const auto& c : C) { float d = std::norm(r - c); if (d < best) { best = d; bp = c; } }
+                err += best; ref += std::norm(bp);
+            }
+            if (ref > 0.0) {
+                const double evm = std::sqrt(err / ref);
+                std::cout << "[EVM] block=" << symbols.first << " scheme=" << scheme
+                          << " evm=" << 100.0 * evm << "% snr_est="
+                          << -20.0 * std::log10(std::max(evm, 1e-6)) << "dB" << std::endl;
+            }
         }
 
         message_block_id += 1;

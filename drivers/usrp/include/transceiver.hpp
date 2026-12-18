@@ -449,7 +449,7 @@ void transmit_thread(uhd::usrp::multi_usrp::sptr usrp,
                      MutexFIFO<std::pair<size_t, std::vector<std::complex<float>>>>& filtered_fifo,
                      double tx_rate, std::vector<unsigned long> channel, double UHD_timeout,
                      std::atomic<bool>& stop_sign, float tx_scale = 1.0f,
-                     size_t tx_spb = 0);
+                     size_t tx_spb = 0, double tx_lead_us = 0.0);
 
 void receive_thread(uhd::usrp::multi_usrp::sptr usrp,
                     std::vector<unsigned long> channel, double rx_rate, double setting_time,

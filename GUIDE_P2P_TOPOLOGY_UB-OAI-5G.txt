@@ -68,7 +68,7 @@
  At the end of the sink's survey, look for:
    [prepare] available frequencies (2400, 2450, ... MHz) saved: ...
    [prepare] topology draft: /workspace/experiments/topologies/draft-<SINK_SERIAL>-<time>.jsonc
-   [prepare]   replace REPLACE_ME_SOURCE_ID ..., then:
+   [prepare]   replace REPLACE_ME_SOURCE_IP ..., then:
    [prepare]   ./run.sh --algo echo --topology <that file> --node snk
 
  The SOURCE's survey writes a draft too (draft-<SOURCE_SERIAL>-...). You do
@@ -91,8 +91,11 @@
  usable, best first. The body has two nodes, src (tx) and snk (rx).
 
  MUST change:
-   src.radio.serial    "REPLACE_ME_SOURCE_ID"  ->  the SOURCE serial from STEP 1
-                       (a run refuses the file until this is real, and names it)
+   src.radio.addr      "REPLACE_ME_SOURCE_IP"  ->  the SOURCE X310's IP address from
+                       STEP 1 (the addr: line of uhd_find_devices). X310 and N210
+                       are opened by address; a B210 draft has src.radio.serial
+                       "REPLACE_ME_SOURCE_ID" instead. A run refuses the file until
+                       this is real, and names it.
 
  CHOOSE how the link-layer ACK comes back:
    "ack_wireless": true    ACK over the air, on each X310's second connector

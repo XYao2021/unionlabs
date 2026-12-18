@@ -69,8 +69,9 @@ class PyphyChannel:
         self.scheme, self.fec, self.k = scheme, fec, k
         self.snr_db, self.soft = snr_db, soft
         self.rng = np.random.RandomState(seed)
-        self.bps = {"BPSK": 1, "QPSK": 2, "8-PSK": 3, "16-QAM": 4,
-                    "DBPSK": 1, "DQPSK": 2}.get(scheme, 2)
+        self.bps = {"BPSK": 1, "QPSK": 2, "8-PSK": 3, "16-QAM": 4, "32-QAM": 5,
+                    "64-QAM": 6, "128-QAM": 7, "256-QAM": 8, "512-QAM": 9,
+                    "1024-QAM": 10, "DBPSK": 1, "DQPSK": 2}.get(scheme.replace("QAM", "-QAM").replace("--", "-"), 2)
 
     def transfer(self, buf):
         p = self.pyphy

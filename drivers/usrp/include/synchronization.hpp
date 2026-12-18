@@ -15,6 +15,7 @@
 #include <iostream>
 #include <complex>
 #include <vector>
+#include <string>
 #include <cmath>
 #include <queue>
 #include <mutex>
@@ -373,3 +374,13 @@ void TimeSync_thread(MutexFIFO<std::pair<size_t, std::vector<std::complex<float>
                      std::vector<std::complex<float>>& preamble_sequence,
                      size_t U, size_t D, int sps, std::atomic<bool>& stop_sign,
                      int Data_length, float threshold);
+
+// Same, with fractional timing recovery (timing_interp.hpp). A separate name, not
+// default arguments, because std::thread(TimeSync_thread, ...) cannot use those.
+void TimeSync_thread_timed(MutexFIFO<std::pair<size_t, std::vector<std::complex<float>>>>& detected_fifo,
+                     MutexFIFO<std::pair<size_t, std::vector<std::complex<float>>>>& synced_fifo,
+                     std::vector<std::complex<float>>& preamble_sequence,
+                     size_t U, size_t D, int sps, std::atomic<bool>& stop_sign,
+                     int Data_length, float threshold,
+                     const std::string& timing_mode,
+                     float timing_loop_bw, float timing_damping);

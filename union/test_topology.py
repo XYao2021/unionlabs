@@ -51,6 +51,7 @@ def parse(argv, algo="fl"):
     a._typed_usrp = {kv.split("=", 1)[0].strip().replace("-", "_")
                      for kv in (getattr(a, "usrp_set", []) or []) if "=" in kv}
     topo = R.apply_topology(ap, a)
+    R.apply_ack(ap, a, topo)
     if a.node is not None:
         a.node = int(a.node)
     if a.role is None:
@@ -820,6 +821,56 @@ mistyped = wrote("mistyped-default", {
     "links": [{"from": "a", "to": "b"}]})
 refuses("a defaults key nothing reads", ["--topology", mistyped, "--node", "a"],
         "has no setting called", algo="echo")
+
+# ══ --ack: one switch for the acknowledgement, like --view ═══════════════════
+print("\n  --ack rf | tcp | none (and UNION_ACK)")
+check("fl-star-radio: the file's reply path is tcp",
+      lambda: parse(["--topology", "fl-star-radio", "--node", "c0"])[0].ack_transport, "tcp")
+check("--ack none turns the ARQ off",
+      lambda: parse(["--topology", "fl-star-radio", "--node", "c0", "--ack", "none"])[0].ack_transport,
+      "none")
+check("--ack none on the server too",
+      lambda: parse(["--topology", "fl-star-radio", "--node", "srv", "--ack", "none"])[0].ack_transport,
+      "none")
+check("--ack none with no topology",
+      lambda: parse(["--role", "tx", "--ack", "none"], algo="echo")[0].ack_transport, "none")
+check("--ack beats a typed --ack-transport",
+      lambda: parse(["--role", "tx", "--ack-transport", "rf", "--ack", "tcp"],
+                    algo="echo")[0].ack_transport, "tcp")
+noack_file = wrote("noack-in-file", {
+    "schema": 1, "name": "noack-in-file", "algo": "echo",
+    "defaults": {"channel": "usrp", "ack": "none"},
+    "nodes": [{"id": "s", "role": "tx", "host": "127.0.0.1",
+               "radio": {"device": "x310", "serial": "AAAA",
+                         "tx": {"ant": "TX/RX", "subdev": "A:0", "freq_mhz": 2450}}},
+              {"id": "k", "role": "rx", "host": "127.0.0.1",
+               "radio": {"device": "x310", "serial": "BBBB",
+                         "rx": {"ant": "RX2", "subdev": "A:0", "freq_mhz": 2450}}}],
+    "links": [{"from": "s", "to": "k", "medium": {"up": "wireless"}}]})
+check("ack: none written in the file reaches an algorithm run",
+      lambda: parse(["--topology", noack_file, "--node", "s"], algo="echo")[0].ack_transport, "none")
+check("--ack tcp overrides the file's none",
+      lambda: parse(["--topology", noack_file, "--node", "s", "--ack", "tcp"],
+                    algo="echo")[0].ack_transport, "tcp")
+refuses("--ack rf on a node that cannot transmit the ACK",
+        ["--topology", "fl-star-radio", "--node", "srv", "--ack", "rf"], "cannot transmit")
+
+
+def _env_default(v):
+    old = os.environ.get("UNION_ACK")
+    os.environ["UNION_ACK"] = v
+    try:
+        return tp.default_ack()
+    finally:
+        if old is None:
+            del os.environ["UNION_ACK"]
+        else:
+            os.environ["UNION_ACK"] = old
+check("UNION_ACK=none is --ack's default", lambda: _env_default("none"), "none")
+check("UNION_ACK=bogus is no override", lambda: _env_default("bogus"), None)
+check("no-ACK strips the ARQ's own modem options",
+      lambda: sorted(pl.noack_cfg({"ack_transport": "none", "ack_port": 5599, "timeout": 3000,
+                                   "max-attempts": 5, "interval": 100})), ["interval"])
 
 # ══ summary ══════════════════════════════════════════════════════════════════
 bad = [label for label, ok in results if not ok]

@@ -330,10 +330,15 @@ def main():
                     default="every",
                     help="per-chunk channel lines (every), the closing summary only, "
                          "or neither")
+    ap.add_argument("--ack", choices=tp.ACK_MODES, default=tp.default_ack(),
+                    help="the ARQ acknowledgement: rf (over the air), tcp (a socket) or "
+                         "none (the modem's plain tx/rx roles, no ARQ). Replaces the "
+                         "file's ack / ack_wireless. UNION_ACK=none makes none the "
+                         "default. Both ends must use the same one.")
     a, extra = ap.parse_known_args()
 
     try:
-        topo = tp.load(a.name)
+        topo = tp.load(a.name, ack=a.ack)
         cmd, notes = command(topo, a.node)
     except tp.TopologyError as e:
         sys.exit(f"topology: {e}")

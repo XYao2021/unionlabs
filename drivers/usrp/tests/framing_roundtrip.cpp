@@ -17,7 +17,7 @@ int main() {
     auto pre = generate_msequence_preamble(m);
     int P = (int)pre.size();
 
-    const char* schemes[] = {"BPSK","QPSK","8-PSK","16-QAM","32-QAM","64-QAM","128-QAM","256-QAM"};
+    const char* schemes[] = {"BPSK","QPSK","8-PSK","16-QAM","32-QAM","64-QAM","128-QAM","256-QAM","512-QAM","1024-QAM"};
     for (auto s : schemes) {
         ModulationType mt;
         try { mt = string_to_mod_type(s); } catch (...) { printf("%-8s : unknown\n", s); continue; }
@@ -39,6 +39,7 @@ int main() {
         // pipeline extracts exactly recv_msg_len = data_syms symbols:
         if ((int)data.size() > data_syms) data.resize(data_syms);
         auto rx_bits = mod.demodulate(data);
+        if ((int)rx_bits.size() > packet_bits) rx_bits.resize(packet_bits);  // as main.cpp/ACQ do
         auto [idx, tot, rpayload, crc_ok] = decode_packet_bits(rx_bits);
 
         bool len_ok = (rpayload.size() == bytes_length);
